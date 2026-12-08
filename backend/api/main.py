@@ -103,7 +103,7 @@ def delete(pid: str, request: Request):
 def cleanup(request: Request): return {"removed": request.app.state.store.cleanup_expired()}
 
 
-HTML_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+HTML_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
                 "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex", "Cache-Control": "no-store"}
 ASSET_HEADERS = {**HTML_HEADERS, "Content-Security-Policy": "sandbox; default-src 'none'"}
 

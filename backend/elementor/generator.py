@@ -56,6 +56,10 @@ class ElementorGenerator:
         self.id_map: dict[str, str] = {}
         self.page_by_ir: dict[str, Page] = {}
 
+    def _by_id(self, ir: DesignIR) -> dict:
+        if getattr(self, "_idx_for", None) is not ir: self._idx_for, self._idx = ir, {m.id: m for m in ir.nodes}
+        return self._idx
+
     def _warn(self, node: Node, code: str, msg: str):
         self.warnings.append({"node": node.id, "code": code, "message": msg})
 
@@ -91,13 +95,17 @@ class ElementorGenerator:
         s = {"typography_typography": "custom", "typography_font_family": tx.font_family,
              "typography_font_size": _dim(tx.font_size), "typography_font_weight": str(tx.font_weight), "align": tx.align}
         if tx.line_height: s["typography_line_height"] = _dim(tx.line_height)
+        if tx.font_size > 32:  # big display text: smaller on tablet/phone (inferred, Figma has no mobile design)
+            for bp, k, floor in (("tablet", 0.75, 28), ("mobile", 0.5, 24)):
+                f = max(floor, round(tx.font_size * k)); s[f"typography_font_size_{bp}"] = _dim(f)
+                if tx.line_height: s[f"typography_line_height_{bp}"] = _dim(round(tx.line_height * f / tx.font_size, 1))
         if tx.letter_spacing is not None: s["typography_letter_spacing"] = _dim(tx.letter_spacing)
         return s
 
     def _text(self, n: Node, eid: str) -> dict:
         tx = n.text; assert tx
         s = self._typo(tx)
-        if n.box.width > 0:  # keep the Figma text width (shrinks on small screens)
+        if n.box.width > 0 and not tx.auto_width:  # keep the Figma text width (shrinks on small screens)
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(n.box.width)
         if tx.font_size >= 24:
             if tx.color: s["title_color"] = tx.color
@@ -163,13 +171,24 @@ class ElementorGenerator:
         if fill: s["background_background"] = "classic"; s["background_color"] = fill.color
         img = next((f for f in n.style.fills if f.kind == "image" and f.asset_ref), None)
         if img:
+            above = [f for f in n.style.fills[n.style.fills.index(img) + 1:] if f.kind == "solid" and f.color]
+            if above:  # a colour layer on top of the photo in Figma = Elementor background overlay
+                s.pop("background_color", None)
+                s["background_overlay_background"] = "classic"; s["background_overlay_color"] = above[-1].color
+            below = [f for f in n.style.fills[:n.style.fills.index(img)] if f.kind == "solid" and f.color]
+            if below: s["background_color"] = below[-1].color
             url = self.asset_urls.get(img.asset_ref, "")
             if url:
                 s["background_background"] = "classic"
                 s["background_image"] = {"url": url, "id": ""}
-                s["background_size"] = "cover"; s["background_position"] = "center center"
+                fit = "contain" if img.asset_ref.startswith("gfx-") else "cover"   # drawn shapes: never crop
+                s["background_size"] = fit; s["background_position"] = "center center"; s["background_repeat"] = "no-repeat"
                 s["min_height"] = _dim(n.box.height)
             else: self._warn(n, "asset_unresolved", f"no file for background image {img.asset_ref!r}")
         if any(n.style.radius): s["border_radius"] = _box4(*n.style.radius)
+        parent = self._by_id(ir).get(n.parent_id or "")
+        if parent is not None and parent.type == NodeType.PAGE: s["overflow"] = "hidden"   # the Figma frame crops its content
+        if parent is not None and parent.type != NodeType.PAGE and 0 < n.box.width < 0.95 * parent.box.width:
+            s["width"] = _dim(n.box.width)  # e.g. a card or a button-like box: don't stretch it to full width
         kids = [self._node(ir, c) for c in ir.children(n.id)]
         return {"id": eid, "elType": "container", "isInner": n.parent_id is not None, "settings": s, "elements": kids}

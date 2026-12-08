@@ -54,6 +54,7 @@ class Text(BaseModel):
     letter_spacing: Optional[float] = None
     color: Optional[str] = None
     align: Literal["left", "center", "right", "justify"] = "left"
+    auto_width: bool = False  # Figma "auto width": one line that grows; don't force a width on it
 
 
 class ResponsiveOverride(BaseModel):

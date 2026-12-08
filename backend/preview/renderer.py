@@ -15,6 +15,7 @@ _ALIGN = {"left", "center", "right", "justify"}
 _JUSTIFY = {"flex-start", "center", "flex-end", "space-between"}
 _ALIGN_ITEMS = {"flex-start", "center", "flex-end", "stretch"}
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+SYSTEM_FONTS = {"arial", "helvetica", "verdana", "georgia", "times new roman", "tahoma", "trebuchet ms", "courier new", "sans-serif", "serif"}
 _TAGS = {"p", "br", "strong", "b", "em", "i", "u", "span", "ul", "ol", "li", "a"} | _HEADINGS
 
 
@@ -91,7 +92,10 @@ class PreviewRenderer:
         if s.get("_element_width") == "initial" and (w := _px(s.get("_element_custom_width"))):
             d += [f"width:{w}", "max-width:100%"]
         fam = s.get("typography_font_family")
-        if isinstance(fam, str) and _FONT.match(fam): d.append(f'font-family:"{fam}",sans-serif')
+        if isinstance(fam, str) and _FONT.match(fam):
+            d.append(f'font-family:"{fam}",sans-serif')
+            w = _n(s.get("typography_font_weight"))
+            self.fonts.setdefault(fam, set()).add(int(w) if w and 100 <= w <= 900 else 400)
         if (v := _px(s.get("typography_font_size"))): d.append(f"font-size:{v}")
         w = _n(s.get("typography_font_weight"))
         if w is not None and 100 <= w <= 900: d.append(f"font-weight:{int(w)}")
@@ -99,6 +103,13 @@ class PreviewRenderer:
         if (v := _px(s.get("typography_letter_spacing"))): d.append(f"letter-spacing:{v}")
         if s.get("align") in _ALIGN: d.append(f"text-align:{s['align']}")
         return d
+
+    def _responsive_typo(self, cls: str, s: dict):
+        for bp in ("tablet", "mobile"):
+            d = []
+            if (v := _px(s.get(f"typography_font_size_{bp}"))): d.append(f"font-size:{v}")
+            if (v := _px(s.get(f"typography_line_height_{bp}"))): d.append(f"line-height:{v}")
+            self._rule(bp, cls, d)
 
     def _el(self, e: dict) -> str:
         eid = e.get("id")
@@ -114,13 +125,19 @@ class PreviewRenderer:
             sfx = f"_{bp}" if bp else ""
             d = []
             if not bp:
-                d += ["display:grid" if s.get("container_type") == "grid" else "display:flex", "box-sizing:border-box", "width:100%"]
+                w = _px(s.get("width"))
+                d += ["display:grid" if s.get("container_type") == "grid" else "display:flex", "box-sizing:border-box",
+                      f"width:{w}" if w else "width:100%", "max-width:100%"]
                 if s.get("flex_wrap") == "wrap": d.append("flex-wrap:wrap")
                 if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
                 bg = s.get("background_image") if isinstance(s.get("background_image"), dict) else {}
                 if bg and (src := self._asset_src(str(bg.get("url", "")))):
-                    d += [f'background-image:url("{src}")', "background-size:cover", "background-position:center"]
+                    ov = str(s.get("background_overlay_color", ""))
+                    layer = f"linear-gradient({ov},{ov})," if _HEX.match(ov) else ""
+                    size = "contain" if s.get("background_size") == "contain" else "cover"
+                    d += [f'background-image:{layer}url("{src}")', f"background-size:{size}", "background-position:center", "background-repeat:no-repeat"]
                 if (v := _px(s.get("min_height"))): d.append(f"min-height:{v}")
+                if s.get("overflow") == "hidden": d.append("overflow:hidden")
                 if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
             if (v := _sides(s.get("padding" + sfx))): d.append(f"padding:{v}")
             g = s.get("flex_gap" + sfx)
@@ -138,6 +155,7 @@ class PreviewRenderer:
 
     def _widget(self, e, cls, s) -> str:
         wt = e.get("widgetType")
+        self._responsive_typo(cls, s)
         if wt == "heading":
             tag = s.get("header_size") if s.get("header_size") in _HEADINGS else "h2"
             d = ["margin:0"] + self._typo(s)
@@ -173,14 +191,23 @@ class PreviewRenderer:
         self.issues.append(f"{e.get('id')}: widget {wt!r} not renderable in preview")
         return ""
 
+    def _font_links(self) -> str:
+        """Elementor loads Google Fonts by family name; the preview does the same so text looks right."""
+        out = []
+        for fam, ws in sorted(self.fonts.items()):
+            if fam.lower() in SYSTEM_FONTS: continue
+            q = fam.replace(" ", "+") + ":wght@" + ";".join(str(w) for w in sorted(ws))
+            out.append(f'<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family={q}&amp;display=swap">')
+        return "".join(out)
+
     def render_page(self, title: str, elements: list[dict]) -> str:
-        self.css = {}; self.issues = []
+        self.css = {}; self.issues = []; self.fonts = {}
         body = "".join(self._el(e) for e in elements if isinstance(e, dict))
-        parts = ["*{box-sizing:border-box}body{margin:0;overflow-wrap:break-word}.e-container>*{min-width:0}"]
+        parts = ["*{box-sizing:border-box}body{margin:0}.e-container>.e-container{min-width:0}"]
         for bp, maxw in BREAKPOINTS:
             rules = self.css.get(bp, [])
             if rules: parts.append("".join(rules) if maxw is None else f"@media (max-width:{maxw}px){{{''.join(rules)}}}")
         return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
                 '<meta name="robots" content="noindex,nofollow">'
-                f"<title>{html.escape(title)}</title><style>{''.join(parts)}</style></head><body>{body}</body></html>")
+                f"<title>{html.escape(title)}</title>{self._font_links()}<style>{''.join(parts)}</style></head><body>{body}</body></html>")

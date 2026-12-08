@@ -27,7 +27,9 @@ TEXT_ALIGN = {"LEFT": "left", "CENTER": "center", "RIGHT": "right", "JUSTIFIED":
 
 
 def _safe(s: str) -> str: return re.sub(r"[^A-Za-z0-9_-]", "-", str(s))[:60]
-def _visible(n: dict) -> bool: return n.get("visible", True) is not False
+def _visible(n: dict) -> bool:
+    # Figma sends absoluteRenderBounds = null for layers that draw nothing (empty, fully clipped)
+    return n.get("visible", True) is not False and not ("absoluteRenderBounds" in n and n["absoluteRenderBounds"] is None)
 
 
 def _hex(c: dict | None, opacity: float = 1.0) -> str | None:
@@ -60,6 +62,13 @@ def _radius(n: dict) -> list[float]:
     r = float(n.get("cornerRadius") or 0); return [r, r, r, r]
 
 
+def _case(t: str, case) -> str:
+    if case == "UPPER": return t.upper()
+    if case == "LOWER": return t.lower()
+    if case == "TITLE": return re.sub(r"(^|\s)(\w)", lambda m: m.group(1) + m.group(2).upper(), t)
+    return t
+
+
 def _font(name) -> str:
     s = re.sub(r"[^A-Za-z0-9 _-]", "", str(name or "")).strip()[:64]
     return s or "Arial"
@@ -83,6 +92,7 @@ class FigmaImporter:
         self.fill_assets: dict[str, str] = {}     # imageRef -> asset id
         self.render_assets: dict[str, str] = {}   # figma node id -> asset id
         self._truncated = False
+        self.clip: dict | None = None             # visible area of the page frame being imported
 
     # ---------------------------------------------------------------- helpers
     def _warn(self, node: str, code: str, msg: str): self.warnings.append({"node": node, "code": code, "message": msg})
@@ -239,21 +249,47 @@ class FigmaImporter:
             return (max(0, w) * max(0, h)) / area(b) if area(b) else 0
         kids = list(kids)
         for a in sorted(kids, key=lambda k: -area(_box(k))):
-            if not any(k is a for k in kids) or a.get("children") or a.get("type") not in SHAPES | {"FRAME", "INSTANCE", "COMPONENT"}: continue
-            if a.get("type") in SHAPES - {"RECTANGLE", "ELLIPSE"} and not _image_ref(a): continue
+            if not any(k is a for k in kids): continue
+            plain = not a.get("children") and a.get("type") in SHAPES | {"FRAME", "INSTANCE", "COMPONENT"}
+            drawn = a.get("type") in CONTAINERS and self._all_shapes(a)          # e.g. a vector card shape group
+            if float(a.get("opacity", 1)) < 0.5 or a.get("blendMode") in ("MULTIPLY", "SCREEN", "OVERLAY"): continue  # faint decoration
+            if not (plain or drawn): continue
             ab, ai = _box(a), next(i for i, k in enumerate(kids) if k is a)
-            on_top = [b for i, b in enumerate(kids) if i > ai and inside(_box(b), ab) >= 0.9 and area(_box(b)) < area(ab)]
+            # solid rectangles and photos stay native backgrounds; any other drawn shape is rendered by Figma
+            native = a.get("type") in ("RECTANGLE", "FRAME", "INSTANCE", "COMPONENT") and not a.get("children")
+            # layers above the shape sit on it; for drawn (transparent-edged) shapes, text below it in the layer list shows through too
+            on_top = [b for i, b in enumerate(kids) if (i > ai or (not native and b.get("type") == "TEXT"))
+                      and b is not a and inside(_box(b), ab) >= 0.8 and area(_box(b)) < area(ab)]
             if not on_top: continue
             v = {"id": a["id"] + ":stack", "type": "FRAME", "name": a.get("name", ""), "_stack": True,
+                 "_render_bg": None if native else a["id"],
                  "absoluteBoundingBox": a.get("absoluteBoundingBox"), "fills": a.get("fills") or [],
                  "cornerRadius": a.get("cornerRadius"), "rectangleCornerRadii": a.get("rectangleCornerRadii"),
                  "transitionNodeID": a.get("transitionNodeID"), "interactions": a.get("interactions"), "children": on_top}
             kids = [v if k is a else k for k in kids if not any(k is b for b in on_top)]
         return kids
 
+    def _on_canvas(self, k: dict) -> bool:
+        """Layers mostly outside the page frame (e.g. the hidden part of a slider) are left out."""
+        if not self.clip: return True
+        b, c = _box(k), self.clip
+        w = min(b["x"] + b["width"], c["x"] + c["width"]) - max(b["x"], c["x"])
+        if b["width"] > 1 and w < 0.5 * b["width"]:
+            self._warn(k.get("id", ""), "off_canvas", f"'{k.get('name', '')}' is mostly outside the page frame and was left out.")
+            return False
+        return True
+
+    def _decorative(self, k: dict) -> bool:
+        """Faint glows and soft multiply-shadows carry no content and would only break the layout."""
+        op = float(k.get("opacity", 1))
+        if op < 0.35 or (k.get("blendMode") in ("MULTIPLY", "SCREEN", "OVERLAY") and op <= 0.5):
+            self._warn(k.get("id", ""), "decorative_skipped", f"Faint decorative layer '{k.get('name', '')}' was left out.")
+            return True
+        return False
+
     def _container(self, n: dict, parent: str, ir_type: str = "container", ir_id: str | None = None):
         nid = ir_id or "n" + _safe(n["id"])
-        kids = [k for k in n.get("children") or [] if _visible(k)]
+        kids = [k for k in n.get("children") or [] if _visible(k) and self._on_canvas(k) and not self._decorative(k)]
         bg, kids = self._split_background(n, kids)
         if n.get("layoutMode") not in ("HORIZONTAL", "VERTICAL", "GRID"): kids = self._stack(kids)
         style = self._style(n, bg)  # a full-size background rectangle wins over the frame's own fill
@@ -266,9 +302,12 @@ class FigmaImporter:
                 flow += [k for k in kids if k.get("layoutPositioning") == "ABSOLUTE"]
             rows = [[k] for k in flow]
         else:
-            rows = self._rows(kids)
+            rows = []
+            for r in self._rows(kids):
+                if len(r) > 1 and len(self._columns(r)) == 1: rows += [[k] for k in sorted(r, key=lambda k: _box(k)["y"])]
+                else: rows.append(r)
             layout = self._approx_layout(_box(n), rows)
-            if len(kids) > 1:
+            if len(kids) > 1 and not n.get("_virtual"):
                 self._warn(n["id"], "layout_approximated",
                            f"'{n.get('name', '')}' has no Auto Layout; layers were stacked by position. Use Auto Layout in Figma for exact results.")
         if not self._add({"id": nid, "figma_id": n["id"], "parent_id": parent, "type": ir_type, "name": n.get("name", ""),
@@ -282,14 +321,31 @@ class FigmaImporter:
             if len(row) == 1 and not indent: self._child(row[0], nid)
             else: self._row(row, nid, f"{nid}-row{i}", fb, indent=round(min(off, 600), 1) if indent else 0)
 
+    def _columns(self, row: list[dict]) -> list[list[dict]]:
+        cols: list[list[dict]] = []
+        for k in sorted(row, key=lambda n: _box(n)["x"]):
+            b = _box(k)
+            if cols:
+                cb = self._bounds(cols[-1])
+                if min(cb["x"] + cb["width"], b["x"] + b["width"]) - max(cb["x"], b["x"]) > 0.3 * min(b["width"] or 1, cb["width"] or 1):
+                    cols[-1].append(k); continue
+            cols.append([k])
+        return cols
+
     def _row(self, row: list[dict], parent: str, rid: str, frame_box: dict, indent: float = 0):
+        cols = self._columns(row)
+        if 1 < len(cols) and any(len(c) > 1 for c in cols):
+            # e.g. headline + paragraph + badges on the left, a form on the right: make real columns
+            row = [c[0] if len(c) == 1 else {"id": c[0]["id"] + ":col", "type": "FRAME", "name": "Column", "_virtual": True,
+                                             "absoluteBoundingBox": self._bounds(c), "fills": [], "children": c} for c in cols]
         rb = self._bounds(row); bs = [_box(k) for k in row]
         gaps = [max(0.0, bs[i + 1]["x"] - (bs[i]["x"] + bs[i]["width"])) for i in range(len(bs) - 1)]
         mids = [b["y"] + b["height"] / 2 for b in bs]
         cross = "center" if max(mids) - min(mids) <= 4 else "start"
         spans = rb["width"] >= 0.8 * frame_box["width"] and len(row) >= 2
         centred = abs(rb["x"] + rb["width"] / 2 - (frame_box["x"] + frame_box["width"] / 2)) <= max(8, 0.03 * frame_box["width"])
-        if indent: spans = centred = False   # row keeps its distance from the left edge
+        if indent:  # row keeps its distance from the left edge; its box includes that space
+            spans = centred = False; rb = dict(rb, x=rb["x"] - indent, width=rb["width"] + indent)
         layout = {"mode": "flex", "direction": "row", "gap": round(min(200, statistics.median(gaps) if gaps else 0), 1),
                   "padding": [0, 0, 0, indent], "main_align": "space-between" if spans else "center" if centred else "start",
                   "cross_align": cross}
@@ -299,17 +355,19 @@ class FigmaImporter:
         for k in row: self._child(k, rid)
 
     def _text(self, n: dict, parent: str):
-        content = str(n.get("characters") or "")
-        if not content.strip(): return
         st = n.get("style") or {}
-        color = next((_hex(f.get("color"), f.get("opacity", 1)) for f in _fills(n) if f.get("type") == "SOLID"), None)
+        content = _case(str(n.get("characters") or ""), st.get("textCase"))
+        if not content.strip(): return
+        color = next((_hex(f.get("color"), f.get("opacity", 1)) for f in _fills(n) if f.get("type") == "SOLID"), None) \
+            or next((_hex(f.get("color"), f.get("opacity", 1)) for f in n.get("strokes") or [] if f.get("type") == "SOLID" and f.get("visible", True) is not False), None)
         w = int(round(float(st.get("fontWeight") or 400) / 100.0) * 100)
         lh = st.get("lineHeightPx"); ls = st.get("letterSpacing")
         text = {"content": content, "font_family": _font(st.get("fontFamily")),
                 "font_size": float(st.get("fontSize") or 16) or 16, "font_weight": max(100, min(900, w)),
                 "line_height": round(float(lh), 2) if lh else None,
                 "letter_spacing": round(float(ls), 2) if ls else None,
-                "color": color, "align": TEXT_ALIGN.get(st.get("textAlignHorizontal"), "left")}
+                "color": color, "align": TEXT_ALIGN.get(st.get("textAlignHorizontal"), "left"),
+                "auto_width": st.get("textAutoResize") == "WIDTH_AND_HEIGHT"}
         if n.get("characterStyleOverrides") and any(n["characterStyleOverrides"]):
             self._warn(n["id"], "mixed_text_styles", f"Text '{content[:30]}' has mixed styles; the main style was used.")
         self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "text",
@@ -326,7 +384,7 @@ class FigmaImporter:
         if not link and url and re.match(r"^(https?://|mailto:|#)", url): link = {"link_url": url}
         self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "button",
                    "name": n.get("name", ""), "box": _box(n), "style": style, **link,
-                   "text": {"content": str(t.get("characters") or n.get("name") or "Button"),
+                   "text": {"content": _case(str(t.get("characters") or n.get("name") or "Button"), st.get("textCase")),
                             "font_family": _font(st.get("fontFamily")), "font_size": float(st.get("fontSize") or 16) or 16,
                             "font_weight": max(100, min(900, int(round(float(st.get("fontWeight") or 400) / 100.0) * 100))),
                             "color": color, "align": "center"}})
@@ -351,11 +409,11 @@ class FigmaImporter:
             texts = self._texts(n)
             if BUTTON_NAME.search(n.get("name") or "") and len(texts) == 1 and not any(_image_ref(k) for k in n.get("children") or []):
                 return self._button(n, parent, texts[0])
-            if n.get("_stack") and len(n["children"]) == 1 and n["children"][0].get("type") == "TEXT" and not _image_ref(n) \
+            if n.get("_stack") and not n.get("_render_bg") and len(n["children"]) == 1 and n["children"][0].get("type") == "TEXT" and not _image_ref(n) \
                     and b["height"] <= 120 and b["width"] <= 600 and any(f.get("type") == "SOLID" for f in _fills(n)):
                 return self._button(n, parent, n["children"][0])
             if _image_ref(n) and not n.get("children"): return self._image_fill(n, parent, _image_ref(n))
-            if not n.get("_stack") and self._all_shapes(n) and b["width"] <= 160 and b["height"] <= 160: return self._rendered(n, parent)
+            if not n.get("_stack") and not n.get("_virtual") and self._all_shapes(n) and b["width"] <= 2400 and b["height"] <= 2400: return self._rendered(n, parent)
             return self._container(n, parent)
         if t in SHAPES:
             ref = _image_ref(n)
@@ -400,6 +458,7 @@ class FigmaImporter:
         for fr in frames: self.page_ids[fr["id"]] = "pg-" + _safe(fr["id"])
         for fr in frames:
             pid = self.page_ids[fr["id"]]; names.append(fr.get("name") or pid)
+            self.clip = _box(fr) if fr.get("clipsContent", True) is not False else None
             self._add({"id": pid, "figma_id": fr["id"], "type": "page", "name": fr.get("name") or pid, "box": _box(fr)})
             self._container(fr, pid, ir_type="section", ir_id="body-" + _safe(fr["id"]))
         assets, data = self._fetch_assets()

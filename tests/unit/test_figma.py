@@ -285,7 +285,7 @@ def test_overlaps_render_on_top_with_background_image(tmp_path):
     info = st.create(r.ir, profile=PROFILE, title="x", assets=r.assets)
     about = st.get_file(info.project_id, info.token, "about-us.html")[0].decode()
     assert 'background-image:url("assets/img-ref_photo' in about and "min-height:500px" in about
-    assert ">Book a call</a>" in about and ".e-container>*{min-width:0}" in about
+    assert ">Book a call</a>" in about and ".e-container>.e-container{min-width:0}" in about
     head, body = about.split("<body>")
     assert body.index("Infinite Growth") > body.index("e-container")    # text is inside the photo container
     assert not [w for w in info.warnings if w["code"] in ("asset_unresolved", "render_issue")]
@@ -309,3 +309,54 @@ def test_layers_keep_their_left_offset():
     title = m["2:2"]; wrap = next(n for n in run(client=FakeClient(overlap_file())).ir.nodes if n.id == title.parent_id)
     assert wrap.name == "Row" and wrap.layout.padding[3] == 80          # 80px in from the frame edge, as in Figma
     assert wrap.responsive and wrap.responsive[0].layout.padding[3] == 16  # ...but only 16px on phones
+
+
+# ------------------------------------------------------------------ free-form (no Auto Layout) pages like real designs
+def freeform_file():
+    R = lambda id, x, y, w, h, fills, **kw: {"id": id, "type": "RECTANGLE", "name": id, "absoluteBoundingBox": BB(x, y, w, h), "fills": fills, **kw}
+    kids = [
+        # hero photo with a dark overlay; headline + text + badges on the left, a form box on the right
+        R("h", 0, 0, 1920, 1000, [{"type": "IMAGE", "imageRef": "ref_photo"}, {"type": "SOLID", "opacity": 0.75, "color": RGB(0, 0, 0)}]),
+        text("t1", "Stop Guessing.", 160, 300, 1000, 280, size=80, weight=700, color=RGB(1, 1, 1)),
+        text("t2", "Most agencies focus on clicks.", 160, 600, 780, 160, size=25, color=RGB(1, 1, 1)),
+        R("badge", 160, 800, 120, 130, [{"type": "IMAGE", "imageRef": "ref_photo"}]),
+        R("form", 1280, 330, 480, 540, [{"type": "SOLID", "opacity": 0.64, "color": RGB(0, 0, 0)}]),
+        text("f1", "Is your budget wasted?", 1300, 360, 430, 110, size=50, weight=700, color=RGB(1, 1, 1)),
+        {**text("lbl", "full name", 1360, 530, 91, 40, size=20, color=RGB(1, 1, 1)),
+         "style": {"fontFamily": "Inter", "fontSize": 20, "textAutoResize": "WIDTH_AND_HEIGHT", "textCase": "TITLE"}},
+        # faint full-width glow and a slider card mostly off the page
+        {"id": "glow", "type": "GROUP", "name": "glow", "opacity": 0.2, "absoluteBoundingBox": BB(0, 700, 1920, 500),
+         "children": [{"id": "gv", "type": "VECTOR", "name": "v", "absoluteBoundingBox": BB(0, 700, 1920, 500)}]},
+        R("offcard", 1600, 1100, 1368, 600, [{"type": "SOLID", "color": RGB(0.9, 0.9, 0.9)}]),
+        # step card drawn as a vector; its title is listed BELOW it in the layers but shows through
+        text("st", "The Audit", 190, 1640, 230, 70, size=50, weight=700),
+        {"id": "card", "type": "GROUP", "name": "card", "absoluteBoundingBox": BB(150, 1530, 420, 320),
+         "children": [{"id": "cv", "type": "VECTOR", "name": "shape", "absoluteBoundingBox": BB(150, 1530, 420, 320),
+                       "fills": [{"type": "SOLID", "color": RGB(0.7, 0, 0)}]}]},
+        text("sd", "We build a roadmap.", 190, 1720, 290, 100, size=23),
+        # a logo made of many small vectors
+        {"id": "logo", "type": "GROUP", "name": "Group 1", "absoluteBoundingBox": BB(160, 40, 220, 86), "children": [
+            {"id": f"lv{i}", "type": "VECTOR", "name": "Vector", "absoluteBoundingBox": BB(160 + 20 * i, 40, 18, 40)} for i in range(9)]},
+    ]
+    page = {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True, "absoluteBoundingBox": BB(0, 0, 1920, 2000),
+            "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}], "children": kids}
+    return {"name": "Free form", "document": page}
+
+def test_freeform_page_like_a_real_design(tmp_path):
+    c = FakeClient(freeform_file()); r = run("1:2", client=c); m = by_fid(r); codes = [w["code"] for w in r.warnings]
+    hero = m["h:stack"]
+    assert [f.kind for f in hero.style.fills] == ["image", "solid"]                       # photo + overlay kept in order
+    col = m["t1:col"]; assert col.layout.direction == "column"                            # left column...
+    assert m["t1"].parent_id == m["t2"].parent_id == m["badge"].parent_id == col.id       # ...holds headline, text, badges
+    assert m["f1"].parent_id == m["form:stack"].id                                        # form content inside the form box
+    assert m["lbl"].text.content == "Full Name" and m["lbl"].text.auto_width              # text case + auto width
+    assert "glow" not in m and "decorative_skipped" in codes                              # faint glow ignored
+    assert "offcard" not in m and "off_canvas" in codes                                   # slider card off the page ignored
+    card = m["card:stack"]
+    assert m["st"].parent_id == card.id and m["sd"].parent_id == card.id                  # text shows through drawn card
+    assert m["logo"].type.value == "image"                                                # logo = one picture
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert "linear-gradient(#000000BF,#000000BF)" in html_ and "overflow:hidden" in html_
+    assert "fonts.googleapis.com/css2?family=Inter" in html_
+    assert "@media (max-width:767px)" in html_ and "font-size:40px" in html_            # 80px headline -> 40px on phones
