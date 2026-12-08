@@ -359,4 +359,73 @@ def test_freeform_page_like_a_real_design(tmp_path):
     html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
     assert "linear-gradient(#000000BF,#000000BF)" in html_ and "overflow:hidden" in html_
     assert "fonts.googleapis.com/css2?family=Inter" in html_
-    assert "@media (max-width:767px)" in html_ and "font-size:40px" in html_            # 80px headline -> 40px on phones
+    assert "@media (max-width:767px)" in html_ and "font-size:32px" in html_            # 80px headline -> 32px on phones
+
+def test_icon_inside_form_field_joins_the_field_and_one_line_text_keeps_one_line(tmp_path):
+    f = freeform_file(); kids = f["document"]["children"]
+    kids.append({"id": "field", "type": "GROUP", "name": "Group 20", "absoluteBoundingBox": BB(1300, 900, 426, 51), "children": [
+        text("fl", "Email", 1360, 900, 90, 40, size=20, color=RGB(1, 1, 1)),
+        {"id": "fline", "type": "LINE", "name": "Line", "absoluteBoundingBox": BB(1300, 950, 426, 0),
+         "strokes": [{"type": "SOLID", "color": RGB(1, 1, 1)}]}]})
+    kids.append({"id": "icon", "type": "FRAME", "name": "ic:email", "absoluteBoundingBox": BB(1320, 908, 24, 24),
+                 "children": [{"id": "iv", "type": "VECTOR", "name": "Vector", "absoluteBoundingBox": BB(1322, 912, 20, 16)}]})
+    m = by_fid(run("1:2", client=FakeClient(f)))
+    field = m["field"]
+    def ancestors(n):
+        ids = []; byid = {x.id: x for x in m.values()}
+        while n.parent_id in byid: n = byid[n.parent_id]; ids.append(n.id)
+        return ids
+    assert field.id in ancestors(m["icon"]) and field.id in ancestors(m["fl"])      # icon now lives in the field
+    assert m["icon"].parent_id == m["fl"].parent_id                                   # ...on the same line as the label
+    gen = ElementorGenerator(PROFILE); gen.generate_pages(run("1:2", client=FakeClient(f)).ir)
+
+
+def test_rich_text_lists_outlines_and_phone_order(tmp_path):
+    f = freeform_file(); kids = f["document"]["children"]
+    kids += [
+        {**text("hl", "Stop Guessing. Start", 160, 1900, 900, 90, size=80, weight=700, color=RGB(1, 1, 1)),
+         "characterStyleOverrides": [0] * 5 + [7] * 8, "styleOverrideTable": {"7": {"fills": [{"type": "SOLID", "color": RGB(0.95, 0.02, 0.02)}]}}},
+        {**text("ls", "One thing.\nTwo things.", 160, 1950, 600, 80, size=25), "lineTypes": ["UNORDERED", "UNORDERED"]},
+        {**text("ol", "google ads", 1000, 1950, 600, 90, size=110, weight=700), "fills": [],
+         "strokes": [{"type": "SOLID", "color": RGB(0.68, 0, 0)}], "strokeWeight": 2},
+    ]
+    f["document"]["absoluteBoundingBox"] = BB(0, 0, 1920, 2100)
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    assert m["hl"].text.runs[0].start == 5 and m["hl"].text.runs[0].color == "#F20505"
+    assert m["ls"].text.list_lines == [True, True] and m["ol"].text.stroke_color == "#AD0000"
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    h = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert 'Stop <span style="color:#F20505">Guessing</span>' in h
+    assert "<ul><li>One thing.</li><li>Two things.</li></ul>" in h
+    assert "-webkit-text-stroke:2px #AD0000" in h
+
+def test_rows_sharing_columns_become_columns_for_phone_order():
+    f = freeform_file(); page = f["document"]
+    page["children"] = [text("lh", "Old way", 140, 100, 670, 90, size=50), text("rh", "New way", 1080, 100, 740, 90, size=50),
+                        text("lp", "Left text", 140, 200, 650, 80), text("rp", "Right text", 1080, 200, 650, 80),
+                        text("ll", "Left list", 150, 330, 600, 240), text("rl", "Right list", 1130, 330, 640, 360)]
+    m = by_fid(run("1:2", client=FakeClient(f)))
+    assert m["lh"].parent_id == m["lp"].parent_id and m["rh"].parent_id == m["rp"].parent_id != m["lh"].parent_id
+    assert m["lh"].parent_id.endswith("col")    # one left column, one right column -> phones read left side first
+
+def test_hostile_span_styles_are_dropped():
+    from backend.preview.renderer import PreviewRenderer
+    el = {"id": "abcdef1", "elType": "widget", "widgetType": "heading", "settings": {
+        "title": 'a <span style="color:#ff0000;background:url(javascript:x);font-size:9999px">b</span>'}, "elements": []}
+    out = PreviewRenderer({}, "https://x.invalid/").render_page("t", [el])
+    assert '<span style="color:#ff0000">b</span>' in out and "javascript" not in out and "9999" not in out
+
+def test_phone_header_badges_and_stats(tmp_path):
+    f = freeform_file(); kids = f["document"]["children"]
+    kids += [text("nav", "About Us      Services      Case Study", 970, 70, 400, 26, size=20),
+             {"id": "ph", "type": "VECTOR", "name": "phone", "absoluteBoundingBox": BB(1440, 64, 38, 38)},
+             text("num", "(925) 391-0389", 1500, 66, 260, 35, size=35, weight=700)]
+    for i, x in enumerate((160, 600, 1000)):
+        kids.append({"id": f"st{i}", "type": "GROUP", "name": "stat", "absoluteBoundingBox": BB(x, 1100, 300, 150), "children": [
+            text(f"sn{i}", "$125M+", x, 1100, 300, 90, size=90, weight=700), text(f"sc{i}", "in Ad Spend", x, 1200, 260, 40, size=25)]})
+    m = by_fid(run("1:2", client=FakeClient(f)))
+    assert m["nav"].hide_on == ["mobile"] and m["num"].hide_on == ["mobile"]          # header: menu text hidden on phones
+    assert m["logo"].responsive[0].box.width == 160                                     # ...logo smaller
+    hdr = m["logo:row"] if "logo:row" in m else next(n for n in m.values() if n.id == m["logo"].parent_id)
+    assert hdr.responsive[0].layout.direction == "row"                                  # ...stays one row
+    assert m["sc0"].text.align_mobile == "center"                                       # stats centred on phones

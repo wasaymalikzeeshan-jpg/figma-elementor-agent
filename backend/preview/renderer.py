@@ -42,12 +42,26 @@ def _safe_href(u: str, internal: dict[str, str]) -> str:
     return ""
 
 
+def _safe_style(style: str) -> str:
+    """Only colour / weight / size declarations with strictly checked values survive."""
+    keep = []
+    for decl in style.split(";"):
+        k, _, v = decl.partition(":"); k, v = k.strip().lower(), v.strip()
+        if k == "color" and _HEX.match(v): keep.append(f"color:{v}")
+        elif k == "font-weight" and re.fullmatch(r"[1-9]00", v): keep.append(f"font-weight:{v}")
+        elif k == "font-size" and re.fullmatch(r"\d{1,3}(\.\d+)?px", v): keep.append(f"font-size:{v}")
+    return ";".join(keep)
+
+
 class _Sanitizer(HTMLParser):
     def __init__(self, internal):
         super().__init__(convert_charrefs=True); self.out: list[str] = []; self.internal = internal; self.open: list[str] = []
 
     def handle_starttag(self, tag, attrs):
         if tag not in _TAGS: return
+        if tag == "span":
+            st = _safe_style(dict(attrs).get("style") or "")
+            self.out.append(f'<span style="{st}">' if st else "<span>"); self.open.append(tag); return
         if tag == "a":
             href = _safe_href(dict(attrs).get("href") or "", self.internal)
             self.out.append(f'<a href="{html.escape(href, quote=True)}" rel="noopener noreferrer">' if href else "<a>")
@@ -102,11 +116,18 @@ class PreviewRenderer:
         if (v := _px(s.get("typography_line_height"))): d.append(f"line-height:{v}")
         if (v := _px(s.get("typography_letter_spacing"))): d.append(f"letter-spacing:{v}")
         if s.get("align") in _ALIGN: d.append(f"text-align:{s['align']}")
+        if s.get("_flex_size") == "none": d.append("flex:0 0 auto")
+        if s.get("text_stroke_text_stroke_type") == "yes" and _HEX.match(str(s.get("text_stroke_stroke_color", ""))):
+            w = _px(s.get("text_stroke_text_stroke")) or "1px"
+            d.append(f"-webkit-text-stroke:{w} {s['text_stroke_stroke_color']}")
         return d
 
     def _responsive_typo(self, cls: str, s: dict):
         for bp in ("tablet", "mobile"):
-            d = []
+            d = ["flex:0 1 auto"] if s.get(f"_flex_size_{bp}") == "shrink" else []
+            if s.get(f"align_{bp}") in _ALIGN: d.append(f"text-align:{s[f'align_{bp}']}")
+            if isinstance(s.get("image"), dict) and (v := _px(s.get(f"width_{bp}"))): d.append(f"width:{v}")
+            if s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none!important")
             if (v := _px(s.get(f"typography_font_size_{bp}"))): d.append(f"font-size:{v}")
             if (v := _px(s.get(f"typography_line_height_{bp}"))): d.append(f"line-height:{v}")
             self._rule(bp, cls, d)
@@ -144,6 +165,9 @@ class PreviewRenderer:
             if isinstance(g, dict) and (r := _n(g.get("row"))) is not None and (c := _n(g.get("column"))) is not None:
                 d.append(f"gap:{r:g}px {c:g}px")
             if s.get("flex_direction" + sfx) in ("row", "column"): d.append(f"flex-direction:{s['flex_direction' + sfx]}")
+            if bp and s.get("flex_wrap" + sfx) == "wrap": d.append("flex-wrap:wrap")
+            if bp and (v := _px(s.get("width" + sfx))): d.append(f"width:{v}")
+            if bp and s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none")
             if s.get("flex_justify_content" + sfx) in _JUSTIFY: d.append(f"justify-content:{s['flex_justify_content' + sfx]}")
             if s.get("flex_align_items" + sfx) in _ALIGN_ITEMS: d.append(f"align-items:{s['flex_align_items' + sfx]}")
             gc = s.get("grid_columns_grid" + sfx)
@@ -203,7 +227,7 @@ class PreviewRenderer:
     def render_page(self, title: str, elements: list[dict]) -> str:
         self.css = {}; self.issues = []; self.fonts = {}
         body = "".join(self._el(e) for e in elements if isinstance(e, dict))
-        parts = ["*{box-sizing:border-box}body{margin:0}.e-container>.e-container{min-width:0}"]
+        parts = ["*{box-sizing:border-box}body{margin:0}.e-container>.e-container{min-width:0}.e-text p,.e-text ul{margin:0}.e-text ul{padding-left:1.2em}"]
         for bp, maxw in BREAKPOINTS:
             rules = self.css.get(bp, [])
             if rules: parts.append("".join(rules) if maxw is None else f"@media (max-width:{maxw}px){{{''.join(rules)}}}")

@@ -29,6 +29,7 @@ class Layout(BaseModel):
     main_align: Literal["start", "center", "end", "space-between"] = "start"
     cross_align: Literal["start", "center", "end", "stretch"] = "start"
     grid_columns: Optional[int] = Field(None, ge=1)
+    wrap: bool = False
 
 
 class Fill(BaseModel):
@@ -45,6 +46,13 @@ class Style(BaseModel):
     shadows: list[dict[str, Any]] = []
 
 
+class TextRun(BaseModel):
+    start: int = Field(ge=0); end: int = Field(ge=0)
+    color: Optional[str] = Field(None, pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
+    weight: Optional[int] = Field(None, ge=100, le=900)
+    size: Optional[float] = Field(None, gt=0)
+
+
 class Text(BaseModel):
     content: str
     font_family: str
@@ -55,6 +63,11 @@ class Text(BaseModel):
     color: Optional[str] = None
     align: Literal["left", "center", "right", "justify"] = "left"
     auto_width: bool = False  # Figma "auto width": one line that grows; don't force a width on it
+    align_mobile: Optional[Literal["left", "center", "right", "justify"]] = None
+    runs: list[TextRun] = []          # words with their own colour/weight/size
+    list_lines: list[bool] = []       # per line: is it a bullet point?
+    stroke_color: Optional[str] = Field(None, pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")  # outlined text
+    stroke_width: float = Field(0, ge=0, le=20)
 
 
 class ResponsiveOverride(BaseModel):
@@ -83,6 +96,7 @@ class Node(BaseModel):
     link_page_id: Optional[str] = Field(None, description="IR id of a PAGE node this element navigates to")
     link_url: Optional[str] = Field(None, pattern=r"^(https?://|#|mailto:)", description="external link")
     responsive: list[ResponsiveOverride] = []
+    hide_on: list[Literal["tablet", "mobile"]] = []
     confidence: float = Field(1.0, ge=0, le=1)
     warnings: list[Warning_] = []
     source: dict[str, Any] = Field(default_factory=dict, description="raw Figma node kept for traceability")

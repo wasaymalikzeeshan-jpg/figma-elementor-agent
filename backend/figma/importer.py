@@ -187,10 +187,14 @@ class FigmaImporter:
                 "padding": [clamp(top), clamp(right), clamp(bottom), clamp(left)],
                 "main_align": "start", "cross_align": "center" if centred else "start"}
 
-    def _mobile(self, L: dict, kids: list[dict]) -> list[dict]:
+    def _full_width(self, n: dict) -> bool:
+        return bool(self.clip) and _box(n)["width"] >= 0.9 * self.clip["width"]
+
+    def _mobile(self, L: dict, kids: list[dict], full: bool = False) -> list[dict]:
         """Figma designs are usually desktop-only, so phones get an inferred layout (flagged as inferred):
         side padding shrinks to 16px, and rows too wide for a phone stack vertically."""
-        p = list(L["padding"]); m = dict(L, padding=[min(p[0], 48), min(p[1], 16), min(p[2], 48), min(p[3], 16)])
+        p = list(L["padding"]); side = 16 if full else None   # full-width sections always keep 16px from the screen edge
+        m = dict(L, padding=[min(p[0], 48), side if full else min(p[1], 16), min(p[2], 48), side if full else min(p[3], 16)], gap=min(L["gap"], 24))
         wide = L["direction"] == "row" and L["mode"] == "flex" and \
             sum(_box(k)["width"] for k in kids) + L["gap"] * max(0, len(kids) - 1) > 420
         if wide: m.update(direction="column", main_align="start", cross_align="stretch" if L["cross_align"] == "stretch" else L["cross_align"])
@@ -242,12 +246,19 @@ class FigmaImporter:
         """Frames without Auto Layout often draw a shape or photo and put text/buttons on top of it.
         Elementor can't overlap freely, so the shape becomes a container (its colour or image as the
         background) and the layers on top of it become its children."""
-        def area(b): return b["width"] * b["height"]
+        def area(b): return max(b["width"], 1) * max(b["height"], 1)   # lines are 0px tall but still have a place
         def inside(b, a):
+            b = dict(b, width=max(b["width"], 1), height=max(b["height"], 1))
             w = min(b["x"] + b["width"], a["x"] + a["width"]) - max(b["x"], a["x"])
             h = min(b["y"] + b["height"], a["y"] + a["height"]) - max(b["y"], a["y"])
             return (max(0, w) * max(0, h)) / area(b) if area(b) else 0
         kids = list(kids)
+        for g in sorted(kids, key=lambda k: -area(_box(k))):
+            if not any(k is g for k in kids) or g.get("type") not in CONTAINERS or not g.get("children") or self._all_shapes(g): continue
+            inner = [b for b in kids if b is not g and inside(_box(b), _box(g)) >= 0.8 and area(_box(b)) < 0.25 * area(_box(g))]
+            if inner:
+                ng = dict(g, children=list(g["children"]) + inner)
+                kids = [ng if k is g else k for k in kids if not any(k is b for b in inner)]
         for a in sorted(kids, key=lambda k: -area(_box(k))):
             if not any(k is a for k in kids): continue
             plain = not a.get("children") and a.get("type") in SHAPES | {"FRAME", "INSTANCE", "COMPONENT"}
@@ -306,13 +317,14 @@ class FigmaImporter:
             for r in self._rows(kids):
                 if len(r) > 1 and len(self._columns(r)) == 1: rows += [[k] for k in sorted(r, key=lambda k: _box(k)["y"])]
                 else: rows.append(r)
+            rows = self._merge_column_rows(rows)
             layout = self._approx_layout(_box(n), rows)
             if len(kids) > 1 and not n.get("_virtual"):
                 self._warn(n["id"], "layout_approximated",
                            f"'{n.get('name', '')}' has no Auto Layout; layers were stacked by position. Use Auto Layout in Figma for exact results.")
         if not self._add({"id": nid, "figma_id": n["id"], "parent_id": parent, "type": ir_type, "name": n.get("name", ""),
                           "box": _box(n), "layout": layout, "style": style, **self._link(n),
-                          "responsive": self._mobile(layout, [k for r in rows for k in r])}):
+                          "responsive": self._mobile(layout, [k for r in rows for k in r], full=self._full_width(n))}):
             return
         fb, pl = _box(n), layout["padding"][3]
         for i, row in enumerate(rows):
@@ -320,6 +332,35 @@ class FigmaImporter:
             indent = not auto and layout["cross_align"] == "start" and off > 8
             if len(row) == 1 and not indent: self._child(row[0], nid)
             else: self._row(row, nid, f"{nid}-row{i}", fb, indent=round(min(off, 600), 1) if indent else 0)
+
+    def _imagelike(self, k: dict) -> bool:
+        if _image_ref(k) and not k.get("children"): return True
+        if k.get("type") in SHAPES: return True
+        return k.get("type") in CONTAINERS and not k.get("_virtual") and not k.get("_stack") and self._all_shapes(k)
+
+    def _row_kind(self, row: list[dict], rb: dict) -> str | None:
+        """Recognise a few common desktop patterns so phones get a sensible layout (all flagged as inferred)."""
+        texts = [k for k in row if k.get("type") == "TEXT"]
+        if self.clip and rb["y"] - self.clip["y"] < 200 and texts and any(self._imagelike(k) for k in row) and len(row) >= 3:
+            return "header"
+        if len(row) >= 2 and all(self._imagelike(k) or (k.get("_stack") and all(self._imagelike(c) for c in k.get("children") or [])) for k in row):
+            return "images"
+        if len(row) >= 3 and all(k.get("type") in ("GROUP", "FRAME") and k.get("children") and not k.get("_virtual")
+                                 and all(c.get("type") == "TEXT" for c in k["children"]) for k in row):
+            return "stats"
+        return None
+
+    def _merge_column_rows(self, rows: list[list[dict]]) -> list[list[dict]]:
+        """Heading row + text row + list row that all split into the same left/right columns become ONE row of
+        columns, so a phone reads the whole left side, then the whole right side (not heading, heading, text, text)."""
+        out: list[list[dict]] = []
+        for r in rows:
+            prev = out[-1] if out else None
+            n = len(self._columns(r))
+            if prev and n > 1 and len(self._columns(prev)) == n and len(self._columns(prev + r)) == n:
+                out[-1] = prev + r
+            else: out.append(list(r))
+        return out
 
     def _columns(self, row: list[dict]) -> list[list[dict]]:
         cols: list[list[dict]] = []
@@ -349,10 +390,42 @@ class FigmaImporter:
         layout = {"mode": "flex", "direction": "row", "gap": round(min(200, statistics.median(gaps) if gaps else 0), 1),
                   "padding": [0, 0, 0, indent], "main_align": "space-between" if spans else "center" if centred else "start",
                   "cross_align": cross}
+        kind = self._row_kind(row, rb)
+        mobile = self._mobile(layout, row)
+        if kind == "header":   # logo + menu + phone: one compact row on phones, menu text hidden
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 16, 0, 16], gap=12,
+                                                                               main_align="space-between", cross_align="center")}]
+        elif kind == "images":  # badges / logos: stay in one (wrapping) row on phones, smaller
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 16, 0, 16], gap=12, wrap=True,
+                                                                               main_align="center", cross_align="center")}]
+        elif kind == "stats" and mobile:  # numbers + captions stacked on phones: centred
+            mobile[0]["layout"].update(cross_align="center")
         if not self._add({"id": rid, "figma_id": row[0]["id"] + ":row", "parent_id": parent, "type": "container",
-                          "name": "Row", "box": rb, "layout": layout, "responsive": self._mobile(layout, row)}):
+                          "name": "Row", "box": rb, "layout": layout, "responsive": mobile}):
             return
+        start = len(self.nodes)
         for k in row: self._child(k, rid)
+        added = self.nodes[start:]
+        if kind == "images":
+            total = sum(_box(k)["width"] for k in row) + 12 * (len(row) - 1)
+            scale = min(1.0, 358 / total) if total else 1.0
+            for d in added:
+                if d.get("parent_id") == rid and d["type"] in ("image", "container"):
+                    w, h = d["box"]["width"] * scale, d["box"]["height"] * scale
+                    d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(d["box"], width=round(w, 1), height=round(h, 1))}]
+        if kind == "header":
+            for d in added:
+                if d.get("parent_id") == rid and d["type"] == "text": d["hide_on"] = ["mobile"]
+                if d.get("parent_id") == rid and d["type"] == "image" and d["box"]["width"] > 160:
+                    s_ = 160 / d["box"]["width"]
+                    d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(d["box"], width=160, height=round(d["box"]["height"] * s_, 1))}]
+        if kind == "stats":
+            blocks = {d["id"] for d in added if d.get("parent_id") == rid}
+            for d in added:
+                if d["type"] == "text" and d.get("parent_id") in blocks: d["text"]["align_mobile"] = "center"
+                if d.get("parent_id") == rid and d["type"] == "container":
+                    base = (d.get("responsive") or [{}])[0].get("layout") or d["layout"]
+                    d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "layout": dict(base, cross_align="center")}]
 
     def _text(self, n: dict, parent: str):
         st = n.get("style") or {}
@@ -368,10 +441,33 @@ class FigmaImporter:
                 "letter_spacing": round(float(ls), 2) if ls else None,
                 "color": color, "align": TEXT_ALIGN.get(st.get("textAlignHorizontal"), "left"),
                 "auto_width": st.get("textAutoResize") == "WIDTH_AND_HEIGHT"}
-        if n.get("characterStyleOverrides") and any(n["characterStyleOverrides"]):
-            self._warn(n["id"], "mixed_text_styles", f"Text '{content[:30]}' has mixed styles; the main style was used.")
+        text["runs"] = self._runs(n, len(content))
+        lt = n.get("lineTypes") or []
+        if any(t in ("UNORDERED", "ORDERED") for t in lt):
+            text["list_lines"] = [t in ("UNORDERED", "ORDERED") for t in lt]
+        if not _fills(n):
+            sc = next((_hex(f.get("color"), f.get("opacity", 1)) for f in n.get("strokes") or [] if f.get("type") == "SOLID" and f.get("visible", True) is not False), None)
+            if sc: text.update(stroke_color=sc, stroke_width=round(float(n.get("strokeWeight") or 1), 1))
         self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "text",
                    "name": n.get("name", ""), "box": _box(n), "text": text})
+
+    def _runs(self, n: dict, length: int) -> list[dict]:
+        """Figma per-character overrides -> ranges with their own colour / weight / size."""
+        ov, table = n.get("characterStyleOverrides") or [], n.get("styleOverrideTable") or {}
+        runs, i = [], 0
+        while i < min(len(ov), length):
+            sid = ov[i]; j = i
+            while j < min(len(ov), length) and ov[j] == sid: j += 1
+            st = table.get(str(sid)) if sid else None
+            if st:
+                r = {"start": i, "end": j}
+                c = next((_hex(f.get("color"), f.get("opacity", 1)) for f in st.get("fills") or [] if f.get("type") == "SOLID"), None)
+                if c: r["color"] = c
+                if st.get("fontWeight"): r["weight"] = max(100, min(900, int(round(float(st["fontWeight"]) / 100.0) * 100)))
+                if st.get("fontSize"): r["size"] = float(st["fontSize"])
+                if len(r) > 2: runs.append(r)
+            i = j
+        return runs
 
     def _button(self, n: dict, parent: str, t: dict):
         st = t.get("style") or {}
