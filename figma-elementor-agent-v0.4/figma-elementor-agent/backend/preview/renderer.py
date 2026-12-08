@@ -1,0 +1,186 @@
+"""Preview renderer: interprets the Elementor-compatible element tree directly.
+
+Consumes the SAME JSON the export package ships, so preview and export cannot drift.
+Every value from the document is validated/escaped before it reaches HTML or CSS.
+"""
+from __future__ import annotations
+import html, math, re
+from html.parser import HTMLParser
+
+BREAKPOINTS = [("", None), ("tablet", 1024), ("mobile", 767)]
+_HEX = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
+_FONT = re.compile(r"^[A-Za-z0-9 _\-]{1,64}$")
+_ID = re.compile(r"^[0-9a-f]{7}$")
+_ALIGN = {"left", "center", "right", "justify"}
+_JUSTIFY = {"flex-start", "center", "flex-end", "space-between"}
+_ALIGN_ITEMS = {"flex-start", "center", "flex-end", "stretch"}
+_HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+_TAGS = {"p", "br", "strong", "b", "em", "i", "u", "span", "ul", "ol", "li", "a"} | _HEADINGS
+
+
+def _n(v) -> float | None:
+    try: f = float(v)
+    except (TypeError, ValueError): return None
+    return f if math.isfinite(f) and -100000 <= f <= 100000 else None
+
+
+def _px(d) -> str | None:
+    f = _n(d.get("size")) if isinstance(d, dict) else None
+    return None if f is None else f"{f:g}px"
+
+
+def _sides(d) -> str | None:
+    if not isinstance(d, dict): return None
+    vals = [_n(d.get(k, 0)) for k in ("top", "right", "bottom", "left")]
+    return None if None in vals else " ".join(f"{v:g}px" for v in vals)
+
+
+def _safe_href(u: str, internal: dict[str, str]) -> str:
+    if u in internal: return internal[u]
+    if u.startswith("#") or re.match(r"^(https?://|mailto:)", u): return u
+    return ""
+
+
+class _Sanitizer(HTMLParser):
+    def __init__(self, internal):
+        super().__init__(convert_charrefs=True); self.out: list[str] = []; self.internal = internal; self.open: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in _TAGS: return
+        if tag == "a":
+            href = _safe_href(dict(attrs).get("href") or "", self.internal)
+            self.out.append(f'<a href="{html.escape(href, quote=True)}" rel="noopener noreferrer">' if href else "<a>")
+        else: self.out.append(f"<{tag}>")
+        if tag != "br": self.open.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in self.open:
+            while self.open:
+                t = self.open.pop(); self.out.append(f"</{t}>")
+                if t == tag: break
+
+    def handle_data(self, data): self.out.append(html.escape(data))
+
+    def result(self) -> str:
+        self.close()
+        while self.open: self.out.append(f"</{self.open.pop()}>")
+        return "".join(self.out)
+
+
+class PreviewRenderer:
+    def __init__(self, internal_links: dict[str, str], asset_base: str):
+        self.internal = internal_links
+        self.asset_base = asset_base
+        self.issues: list[str] = []
+        self.css: dict[str, list[str]] = {}
+
+    def _clean_html(self, s) -> str:
+        p = _Sanitizer(self.internal); p.feed(s if isinstance(s, str) else ""); return p.result()
+
+    def _asset_src(self, url: str) -> str:
+        if url.startswith(self.asset_base):
+            name = url[len(self.asset_base):]
+            if re.fullmatch(r"[A-Za-z0-9_.\-]+", name): return "assets/" + name
+        return ""
+
+    def _rule(self, bp: str, cls: str, decls: list[str]):
+        if decls: self.css.setdefault(bp, []).append(f".{cls}{{{';'.join(decls)}}}")
+
+    def _typo(self, s: dict) -> list[str]:
+        d = []
+        if s.get("_element_width") == "initial" and (w := _px(s.get("_element_custom_width"))):
+            d += [f"width:{w}", "max-width:100%"]
+        fam = s.get("typography_font_family")
+        if isinstance(fam, str) and _FONT.match(fam): d.append(f'font-family:"{fam}",sans-serif')
+        if (v := _px(s.get("typography_font_size"))): d.append(f"font-size:{v}")
+        w = _n(s.get("typography_font_weight"))
+        if w is not None and 100 <= w <= 900: d.append(f"font-weight:{int(w)}")
+        if (v := _px(s.get("typography_line_height"))): d.append(f"line-height:{v}")
+        if (v := _px(s.get("typography_letter_spacing"))): d.append(f"letter-spacing:{v}")
+        if s.get("align") in _ALIGN: d.append(f"text-align:{s['align']}")
+        return d
+
+    def _el(self, e: dict) -> str:
+        eid = e.get("id")
+        if not isinstance(eid, str) or not _ID.match(eid):
+            self.issues.append("element with invalid id skipped"); return ""
+        cls, s = f"e-{eid}", e.get("settings") if isinstance(e.get("settings"), dict) else {}
+        if e.get("elType") == "container": return self._container(e, cls, s)
+        if e.get("elType") == "widget": return self._widget(e, cls, s)
+        self.issues.append(f"{eid}: unknown elType"); return ""
+
+    def _container(self, e, cls, s) -> str:
+        for bp, _ in BREAKPOINTS:
+            sfx = f"_{bp}" if bp else ""
+            d = []
+            if not bp:
+                d += ["display:grid" if s.get("container_type") == "grid" else "display:flex", "box-sizing:border-box", "width:100%"]
+                if s.get("flex_wrap") == "wrap": d.append("flex-wrap:wrap")
+                if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
+                bg = s.get("background_image") if isinstance(s.get("background_image"), dict) else {}
+                if bg and (src := self._asset_src(str(bg.get("url", "")))):
+                    d += [f'background-image:url("{src}")', "background-size:cover", "background-position:center"]
+                if (v := _px(s.get("min_height"))): d.append(f"min-height:{v}")
+                if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
+            if (v := _sides(s.get("padding" + sfx))): d.append(f"padding:{v}")
+            g = s.get("flex_gap" + sfx)
+            if isinstance(g, dict) and (r := _n(g.get("row"))) is not None and (c := _n(g.get("column"))) is not None:
+                d.append(f"gap:{r:g}px {c:g}px")
+            if s.get("flex_direction" + sfx) in ("row", "column"): d.append(f"flex-direction:{s['flex_direction' + sfx]}")
+            if s.get("flex_justify_content" + sfx) in _JUSTIFY: d.append(f"justify-content:{s['flex_justify_content' + sfx]}")
+            if s.get("flex_align_items" + sfx) in _ALIGN_ITEMS: d.append(f"align-items:{s['flex_align_items' + sfx]}")
+            gc = s.get("grid_columns_grid" + sfx)
+            if isinstance(gc, dict) and (k := _n(gc.get("size"))) and 1 <= k <= 24:
+                d.append(f"grid-template-columns:repeat({int(k)},1fr)")
+            self._rule(bp, cls, d)
+        kids = "".join(self._el(c) for c in e.get("elements", []) if isinstance(c, dict))
+        return f'<div class="{cls} e-container">{kids}</div>'
+
+    def _widget(self, e, cls, s) -> str:
+        wt = e.get("widgetType")
+        if wt == "heading":
+            tag = s.get("header_size") if s.get("header_size") in _HEADINGS else "h2"
+            d = ["margin:0"] + self._typo(s)
+            if _HEX.match(str(s.get("title_color", ""))): d.append(f"color:{s['title_color']}")
+            self._rule("", cls, d)
+            return f'<{tag} class="{cls}">{self._clean_html(s.get("title"))}</{tag}>'
+        if wt == "text-editor":
+            d = self._typo(s)
+            if _HEX.match(str(s.get("text_color", ""))): d.append(f"color:{s['text_color']}")
+            self._rule("", cls, d)
+            return f'<div class="{cls} e-text">{self._clean_html(s.get("editor"))}</div>'
+        if wt == "button":
+            d = ["display:inline-block", "padding:12px 24px", "text-decoration:none"] + self._typo(s)
+            if _HEX.match(str(s.get("button_text_color", ""))): d.append(f"color:{s['button_text_color']}")
+            if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
+            if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
+            self._rule("", cls, d)
+            link = s.get("link") if isinstance(s.get("link"), dict) else {}
+            href = _safe_href(str(link.get("url", "")), self.internal)
+            tag = f'a href="{html.escape(href, quote=True)}"' if href else "span"
+            end = "a" if href else "span"
+            return f'<{tag} class="{cls} e-button">{self._clean_html(s.get("text"))}</{end}>'
+        if wt in ("image", "icon"):
+            img = s.get("image") if isinstance(s.get("image"), dict) else {}
+            src = self._asset_src(str(img.get("url", "")))
+            w = _px(s.get("width")) or "auto"
+            if not src:
+                self.issues.append(f"{e.get('id')}: image has no resolvable asset")
+                self._rule("", cls, [f"width:{w}", "min-height:80px", "border:2px dashed #c00", "max-width:100%"])
+                return f'<div class="{cls} e-missing-image" role="img" aria-label="missing image"></div>'
+            self._rule("", cls, [f"width:{w}", "max-width:100%", "height:auto", "display:block"])
+            return f'<img class="{cls}" src="{html.escape(src, quote=True)}" alt="">'
+        self.issues.append(f"{e.get('id')}: widget {wt!r} not renderable in preview")
+        return ""
+
+    def render_page(self, title: str, elements: list[dict]) -> str:
+        self.css = {}; self.issues = []
+        body = "".join(self._el(e) for e in elements if isinstance(e, dict))
+        parts = ["*{box-sizing:border-box}body{margin:0;overflow-wrap:break-word}.e-container>*{min-width:0}"]
+        for bp, maxw in BREAKPOINTS:
+            rules = self.css.get(bp, [])
+            if rules: parts.append("".join(rules) if maxw is None else f"@media (max-width:{maxw}px){{{''.join(rules)}}}")
+        return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<meta name="robots" content="noindex,nofollow">'
+                f"<title>{html.escape(title)}</title><style>{''.join(parts)}</style></head><body>{body}</body></html>")

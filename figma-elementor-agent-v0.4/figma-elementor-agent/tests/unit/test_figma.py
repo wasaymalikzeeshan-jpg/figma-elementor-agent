@@ -1,0 +1,311 @@
+"""Figma import tests. A fake client returns JSON shaped like the real Figma REST API."""
+import io, json, urllib.error
+import pytest
+from fastapi.testclient import TestClient
+from backend.figma.client import FigmaClient, FigmaError, parse_figma_url
+from backend.figma.importer import FigmaImporter, import_figma
+from backend.elementor.generator import ElementorGenerator
+from backend.elementor.profiles import ElementorProfile
+from backend.preview.store import PreviewStore
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+JPG = b"\xff\xd8\xff" + b"0" * 64
+PROFILE = ElementorProfile.from_version("3.28.0")
+RGB = lambda r, g, b, a=1: {"r": r, "g": g, "b": b, "a": a}
+BB = lambda x, y, w, h: {"x": x, "y": y, "width": w, "height": h}
+
+
+def text(id, chars, x, y, w, h, size=16, weight=400, color=RGB(0, 0, 0), align="LEFT", **kw):
+    return {"id": id, "type": "TEXT", "name": chars[:20], "characters": chars, "absoluteBoundingBox": BB(x, y, w, h),
+            "style": {"fontFamily": "Inter", "fontSize": size, "fontWeight": weight, "lineHeightPx": size * 1.3,
+                      "letterSpacing": 0, "textAlignHorizontal": align},
+            "fills": [{"type": "SOLID", "color": color}], **kw}
+
+
+def figma_file():
+    nav = {"id": "1:10", "type": "FRAME", "name": "Nav", "layoutMode": "HORIZONTAL", "itemSpacing": 32,
+           "paddingTop": 20, "paddingRight": 80, "paddingBottom": 20, "paddingLeft": 80,
+           "primaryAxisAlignItems": "SPACE_BETWEEN", "counterAxisAlignItems": "CENTER",
+           "absoluteBoundingBox": BB(0, 0, 1440, 80), "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}],
+           "children": [text("1:11", "Acme", 80, 25, 100, 30, size=24, weight=700),
+                        {"id": "1:12", "type": "VECTOR", "name": "menu icon", "absoluteBoundingBox": BB(1330, 28, 24, 24)},
+                        {"id": "1:13", "type": "TEXT", "name": "hidden", "visible": False, "characters": "secret",
+                         "absoluteBoundingBox": BB(0, 0, 10, 10), "style": {}}]}
+    hero = {"id": "1:20", "type": "FRAME", "name": "Hero", "absoluteBoundingBox": BB(0, 80, 1440, 600), "fills": [],
+            "children": [
+                {"id": "1:21", "type": "RECTANGLE", "name": "bg", "absoluteBoundingBox": BB(0, 80, 1440, 600),
+                 "fills": [{"type": "SOLID", "color": RGB(0.1, 0.1, 0.2)}]},
+                text("1:22", "Build faster", 420, 200, 600, 70, size=56, weight=700, color=RGB(1, 1, 1), align="CENTER"),
+                text("1:23", "Turn designs into sites.", 520, 290, 400, 30, size=20, color=RGB(0.8, 0.8, 0.8), align="CENTER"),
+                {"id": "1:24", "type": "INSTANCE", "name": "Button/Primary", "absoluteBoundingBox": BB(560, 360, 150, 50),
+                 "transitionNodeID": "2:1", "cornerRadius": 8, "fills": [{"type": "SOLID", "color": RGB(0.15, 0.4, 0.9)}],
+                 "children": [text("1:25", "About us", 580, 372, 110, 26, color=RGB(1, 1, 1))]},
+                {"id": "1:26", "type": "FRAME", "name": "Button/Ghost", "absoluteBoundingBox": BB(730, 360, 150, 50),
+                 "fills": [], "children": [text("1:27", "Docs", 750, 372, 110, 26)]},
+                {"id": "1:28", "type": "RECTANGLE", "name": "photo", "absoluteBoundingBox": BB(420, 450, 600, 200),
+                 "fills": [{"type": "IMAGE", "imageRef": "ref_photo", "scaleMode": "FILL"}]},
+            ]}
+    home = {"id": "1:2", "type": "FRAME", "name": "Home", "layoutMode": "VERTICAL", "itemSpacing": 0,
+            "absoluteBoundingBox": BB(0, 0, 1440, 900), "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}],
+            "children": [nav, hero]}
+    about = {"id": "2:1", "type": "FRAME", "name": "About Us", "absoluteBoundingBox": BB(2000, 0, 1440, 900),
+             "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}],
+             "children": [text("2:2", "About Acme", 2080, 80, 600, 50, size=40, weight=700),
+                          text("2:3", "We make tools.", 2080, 150, 600, 30)]}
+    return {"name": "Acme Site", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "type": "CANVAS", "name": "Website", "children": [home, about]},
+        {"id": "0:2", "type": "CANVAS", "name": "Drafts", "children": []}]}}
+
+
+class FakeClient:
+    def __init__(self, f=None): self.f = f or figma_file(); self.downloads = []
+    def get_file(self, key): return self.f
+    def get_node(self, key, nid):
+        def find(n):
+            if n.get("id") == nid: return n
+            for k in n.get("children") or []:
+                r = find(k)
+                if r: return r
+        n = find(self.f["document"])
+        if not n: raise FigmaError("That frame (node-id) wasn't found in the file.")
+        return {"name": self.f["name"], "document": n}
+    def image_fills(self, key): return {"ref_photo": "https://s3-alpha.figma.com/img/photo"}
+    def render_nodes(self, key, ids): return {i: f"https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/{i}" for i in ids}
+    def download(self, url): self.downloads.append(url); return JPG if "photo" in url else PNG
+
+
+def run(node=None, client=None):
+    return FigmaImporter(client or FakeClient(), "AbCdEfGhIjKlMn").run(node)
+
+
+# ------------------------------------------------------------------ URL parsing
+@pytest.mark.parametrize("url,key,node", [
+    ("https://www.figma.com/design/AbCdEfGhIjKlMn/My-Site?node-id=12-34&t=x", "AbCdEfGhIjKlMn", "12:34"),
+    ("https://www.figma.com/file/AbCdEfGhIjKlMn/My-Site", "AbCdEfGhIjKlMn", None),
+    ("https://figma.com/proto/AbCdEfGhIjKlMn/x?node-id=1%3A2", "AbCdEfGhIjKlMn", "1:2"),
+    ("AbCdEfGhIjKlMn", "AbCdEfGhIjKlMn", None),
+])
+def test_parse_url(url, key, node): assert parse_figma_url(url) == (key, node)
+
+@pytest.mark.parametrize("bad", ["", "https://evil.com/design/AbCdEfGhIjKlMn/x", "http://www.figma.com/design/AbCdEfGhIjKlMn/x",
+                                 "https://www.figma.com/community/file/123", "https://figma.com.evil.io/design/AbCdEfGhIjKlMn/x"])
+def test_parse_url_rejects(bad):
+    with pytest.raises(FigmaError): parse_figma_url(bad)
+
+
+# ------------------------------------------------------------------ conversion
+def by_fid(r): return {n.figma_id: n for n in r.ir.nodes}
+
+def test_pages_and_other_canvas_warning():
+    r = run(); pages = [n for n in r.ir.nodes if n.type.value == "page"]
+    assert [p.name for p in pages] == ["Home", "About Us"] and r.pages == ["Home", "About Us"]
+    assert any(w["code"] == "other_figma_pages" and "Drafts" in w["message"] for w in r.warnings)
+
+def test_auto_layout_is_exact():
+    nav = by_fid(run())["1:10"]
+    assert nav.layout.mode == "flex" and nav.layout.direction == "row" and nav.layout.gap == 32
+    assert nav.layout.padding == (20, 80, 20, 80) and nav.layout.main_align == "space-between" and nav.layout.cross_align == "center"
+    assert nav.style.fills[0].color == "#FFFFFF"
+
+def test_text_styles_and_hidden_skipped():
+    m = by_fid(run()); t = m["1:22"]
+    assert t.text.content == "Build faster" and t.text.font_size == 56 and t.text.font_weight == 700
+    assert t.text.color == "#FFFFFF" and t.text.align == "center" and t.text.font_family == "Inter"
+    assert "1:13" not in m
+
+def test_free_layout_background_rows_and_warning():
+    r = run(); m = by_fid(r); hero = m["1:20"]
+    assert hero.style.fills[0].color == "#1A1A33"           # full-size first rectangle -> background
+    assert "1:21" not in m                                   # ...and not rendered as a layer
+    assert hero.layout.direction == "column" and hero.layout.cross_align == "center"
+    row = m["1:24:row"]                                       # two buttons side by side -> one row
+    assert row.layout.direction == "row" and m["1:24"].parent_id == row.id == m["1:26"].parent_id
+    assert any(w["code"] == "layout_approximated" and w["node"] == "1:20" for w in r.warnings)
+
+def test_button_detection_and_page_link():
+    m = by_fid(run()); b = m["1:24"]
+    assert b.type.value == "button" and b.text.content == "About us" and b.style.radius == (8, 8, 8, 8)
+    about_page = next(n for n in run().ir.nodes if n.type.value == "page" and n.figma_id == "2:1")
+    assert b.link_page_id == about_page.id and b.style.fills[0].color == "#2666E6"
+    assert m["1:26"].type.value == "button"
+
+def test_images_and_icons_become_assets():
+    c = FakeClient(); r = run(client=c); m = by_fid(r)
+    photo, icon = m["1:28"], m["1:12"]
+    assert photo.type.value == "image" and icon.type.value == "image"
+    kinds = {a.id: a.kind for a in r.ir.assets}
+    assert kinds[photo.asset_ref] == "jpg" and kinds[icon.asset_ref] == "png"
+    assert r.assets[photo.asset_ref] == JPG and r.assets[icon.asset_ref] == PNG and len(c.downloads) == 2
+
+def test_link_to_single_frame_imports_one_page():
+    r = run("2:1"); pages = [n for n in r.ir.nodes if n.type.value == "page"]
+    assert [p.name for p in pages] == ["About Us"] and not any(w["code"] == "other_figma_pages" for w in r.warnings)
+
+def test_link_to_single_text_layer_is_rejected():
+    with pytest.raises(FigmaError): run("2:2")
+
+def test_end_to_end_preview_has_real_content(tmp_path):
+    r = run(); store = PreviewStore(tmp_path)
+    info = store.create(r.ir, profile=PROFILE, title=r.title, assets=r.assets)
+    assert info.pages == ["index", "about-us"]
+    home = store.get_file(info.project_id, info.token, "index.html")[0].decode()
+    for s in ("Build faster", "Turn designs into sites.", 'href="about-us.html"', "Acme", "<img"):
+        assert s in home
+    assert "About Acme" in store.get_file(info.project_id, info.token, "about-us.html")[0].decode()
+    assert not [w for w in info.warnings if w["code"] in ("asset_missing", "render_issue")]
+
+def test_missing_image_bytes_are_reported_not_crashing(tmp_path):
+    class NoImg(FakeClient):
+        def image_fills(self, key): return {}
+    r = run(client=NoImg()); info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, assets=r.assets)
+    assert any(w["code"] == "asset_missing" for w in info.warnings)
+
+def test_unsupported_and_limits():
+    f = figma_file(); home = f["document"]["children"][0]["children"][0]
+    home["children"].append({"id": "1:90", "type": "STICKY", "name": "note", "absoluteBoundingBox": BB(0, 0, 10, 10)})
+    r = FigmaImporter(FakeClient(f), "k", max_nodes=5).run()
+    assert any(w["code"] == "too_many_layers" for w in r.warnings) and len(r.ir.nodes) == 5
+    r = run(client=FakeClient(f))
+    assert any(w["code"] == "unsupported_layer" for w in r.warnings)
+
+
+# ------------------------------------------------------------------ client
+class _Resp(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *a): self.close()
+
+def test_client_sends_token_and_maps_errors():
+    seen = {}
+    def ok(req, timeout): seen["h"] = dict(req.header_items()); seen["u"] = req.full_url; return _Resp(json.dumps({"name": "x", "document": {}}).encode())
+    FigmaClient("figd_abc", opener=ok).get_file("KEY")
+    assert seen["h"]["X-figma-token"] == "figd_abc" and seen["u"] == "https://api.figma.com/v1/files/KEY"
+    def denied(req, timeout): raise urllib.error.HTTPError(req.full_url, 403, "no", {}, None)
+    with pytest.raises(FigmaError, match="refused access"): FigmaClient("t", opener=denied).get_file("KEY")
+
+def test_client_refuses_foreign_image_hosts_and_bad_tokens():
+    c = FigmaClient("t", opener=lambda req, timeout: _Resp(PNG))
+    assert c.download("https://s3-alpha.figma.com/img/a") == PNG
+    for bad in ("http://s3-alpha.figma.com/x", "https://169.254.169.254/latest", "https://evil.com/x.png"):
+        with pytest.raises(FigmaError): c.download(bad)
+    with pytest.raises(FigmaError): FigmaClient("")
+    with pytest.raises(FigmaError): FigmaClient("has space")
+
+
+# ------------------------------------------------------------------ API + dashboard
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    monkeypatch.setenv("F2E_API_KEY", "k")
+    import backend.api.main as m
+    monkeypatch.setitem(m.app.state._state, "store", PreviewStore(tmp_path))
+    monkeypatch.setattr(m, "make_figma_client", lambda token: FakeClient())
+    return TestClient(m.app)
+
+def test_api_figma_import_creates_preview(api):
+    r = api.post("/figma/import", headers={"x-api-key": "k"},
+                 json={"figma_url": "https://www.figma.com/design/AbCdEfGhIjKlMn/Acme", "figma_token": "figd_x"})
+    assert r.status_code == 200, r.text
+    j = r.json(); assert j["pages"] == ["index", "about-us"] and j["title"] == "Acme Site"
+    assert any(w["code"] == "layout_approximated" for w in j["warnings"])
+    path = j["preview_url"].split("://", 1)[1].split("/", 1)[1]
+    page = api.get("/" + path)
+    assert page.status_code == 200 and "Build faster" in page.text
+    assert api.get(f"/previews/{j['project_id']}/export.zip", headers={"x-api-key": "k"}).status_code == 200
+
+def test_api_figma_import_needs_key_and_reports_figma_errors(api):
+    body = {"figma_url": "https://www.figma.com/design/AbCdEfGhIjKlMn/Acme", "figma_token": "figd_x"}
+    assert api.post("/figma/import", json=body).status_code == 401
+    r = api.post("/figma/import", headers={"x-api-key": "k"}, json={**body, "figma_url": "https://evil.com/x"})
+    assert r.status_code == 400 and "figma.com" in r.json()["detail"]
+
+def test_dashboard_is_served(api):
+    r = api.get("/")
+    assert r.status_code == 200 and "Figma" in r.text and "text/html" in r.headers["content-type"]
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+
+
+def test_mobile_layout_is_inferred_and_flagged():
+    m = by_fid(run()); hero = m["1:20"]
+    assert hero.layout.padding[1] > 100                          # desktop keeps the Figma spacing
+    mob = hero.responsive[0]
+    assert mob.breakpoint == "mobile" and mob.inferred and mob.layout.padding[1] == 16 and mob.layout.padding[3] == 16
+    assert m["1:24:row"].layout.main_align == "center"           # centred buttons stay centred
+    nav = m["1:10"]                                              # narrow row (logo + icon) stays a row on phones
+    assert all(o.layout.direction == "row" for o in nav.responsive)
+
+def test_wide_rows_stack_on_mobile_in_rendered_preview(tmp_path):
+    f = figma_file(); hero = f["document"]["children"][0]["children"][0]["children"][1]
+    hero["children"][3]["absoluteBoundingBox"] = BB(300, 360, 400, 50)
+    hero["children"][4]["absoluteBoundingBox"] = BB(740, 360, 400, 50)
+    r = run(client=FakeClient(f)); m = by_fid(r)
+    assert m["1:24:row"].responsive[0].layout.direction == "column"
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, assets=r.assets)
+    css = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert "@media (max-width:767px)" in css and "flex-direction:column" in css.split("@media (max-width:767px)")[1]
+
+def test_api_groups_repeated_warnings(api):
+    j = api.post("/figma/import", headers={"x-api-key": "k"},
+                 json={"figma_url": "https://www.figma.com/design/AbCdEfGhIjKlMn/Acme", "figma_token": "figd_x"}).json()
+    codes = [w["code"] for w in j["warnings"]]
+    assert len(codes) == len(set(codes))
+    la = next(w for w in j["warnings"] if w["code"] == "layout_approximated")
+    assert la["count"] == 2 and "1 more like this" in la["message"]
+
+
+# ------------------------------------------------------------------ layers on top of shapes/photos
+def overlap_file():
+    f = figma_file(); about = f["document"]["children"][0]["children"][1]
+    about["children"] += [
+        # red rectangle with white text on top = a button drawn without Auto Layout
+        {"id": "2:10", "type": "RECTANGLE", "name": "Rectangle 5", "absoluteBoundingBox": BB(2080, 220, 260, 60),
+         "cornerRadius": 4, "fills": [{"type": "SOLID", "color": RGB(0.5, 0, 0)}], "transitionNodeID": "1:2"},
+        text("2:11", "Book a call", 2120, 236, 180, 28, color=RGB(1, 1, 1)),
+        # photo with a headline and a line of text on top of it
+        {"id": "2:20", "type": "RECTANGLE", "name": "hero photo", "absoluteBoundingBox": BB(2000, 320, 1440, 500),
+         "fills": [{"type": "IMAGE", "imageRef": "ref_photo"}]},
+        text("2:21", "Infinite Growth", 2200, 420, 900, 80, size=64, weight=800, color=RGB(1, 1, 1)),
+        text("2:22", "Media that scales", 2200, 520, 600, 30, size=20, color=RGB(1, 1, 1)),
+    ]
+    return f
+
+def test_text_on_shape_becomes_button_inside_shape():
+    r = run(client=FakeClient(overlap_file())); m = by_fid(r)
+    b = m["2:10:stack"]
+    assert b.type.value == "button" and b.text.content == "Book a call" and b.style.fills[0].color == "#800000"
+    assert b.text.color == "#FFFFFF" and b.link_page_id.startswith("pg-") and "2:11" not in m
+
+def test_text_on_photo_becomes_children_of_image_background():
+    r = run(client=FakeClient(overlap_file())); m = by_fid(r)
+    hero = m["2:20:stack"]
+    assert hero.type.value == "container" and hero.style.fills[0].kind == "image"
+    assert m["2:21"].parent_id == hero.id and m["2:22"].parent_id == hero.id
+    assert hero.layout.padding[0] == 100 and hero.layout.padding[3] == 200   # text keeps its offset on the photo
+
+def test_overlaps_render_on_top_with_background_image(tmp_path):
+    r = run(client=FakeClient(overlap_file())); st = PreviewStore(tmp_path)
+    info = st.create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    about = st.get_file(info.project_id, info.token, "about-us.html")[0].decode()
+    assert 'background-image:url("assets/img-ref_photo' in about and "min-height:500px" in about
+    assert ">Book a call</a>" in about and ".e-container>*{min-width:0}" in about
+    head, body = about.split("<body>")
+    assert body.index("Infinite Growth") > body.index("e-container")    # text is inside the photo container
+    assert not [w for w in info.warnings if w["code"] in ("asset_unresolved", "render_issue")]
+
+def test_renderer_ignores_foreign_background_urls():
+    from backend.preview.renderer import PreviewRenderer
+    el = {"id": "abcdef1", "elType": "container", "settings": {"background_image": {"url": "javascript:alert(1)"},
+          "min_height": {"unit": "px", "size": "1e9"}}, "elements": []}
+    out = PreviewRenderer({}, "https://f2e-assets.example.invalid/").render_page("t", [el])
+    assert "javascript" not in out and "background-image" not in out and "min-height" not in out
+
+def test_api_raw_figma_download_for_troubleshooting(api):
+    body = {"figma_url": "https://www.figma.com/design/AbCdEfGhIjKlMn/Acme", "figma_token": "figd_x"}
+    assert api.post("/figma/raw", json=body).status_code == 401
+    r = api.post("/figma/raw", headers={"x-api-key": "k"}, json=body)
+    assert r.status_code == 200 and r.json()["name"] == "Acme Site" and "attachment" in r.headers["content-disposition"]
+    assert "figd_x" not in r.text
+
+def test_layers_keep_their_left_offset():
+    m = by_fid(run(client=FakeClient(overlap_file())))
+    title = m["2:2"]; wrap = next(n for n in run(client=FakeClient(overlap_file())).ir.nodes if n.id == title.parent_id)
+    assert wrap.name == "Row" and wrap.layout.padding[3] == 80          # 80px in from the frame edge, as in Figma
+    assert wrap.responsive and wrap.responsive[0].layout.padding[3] == 16  # ...but only 16px on phones
