@@ -97,6 +97,8 @@ class ElementorGenerator:
     def _text(self, n: Node, eid: str) -> dict:
         tx = n.text; assert tx
         s = self._typo(tx)
+        if n.box.width > 0:  # keep the Figma text width (shrinks on small screens)
+            s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(n.box.width)
         if tx.font_size >= 24:
             if tx.color: s["title_color"] = tx.color
             return self._widget(eid, "heading", {"title": _html_text(tx.content), "header_size": "h2", **s})
@@ -159,6 +161,15 @@ class ElementorGenerator:
         if n.confidence < 0.7: self._warn(n, "low_confidence", f"confidence={n.confidence}")
         fill = next((f for f in n.style.fills if f.kind == "solid" and f.color), None)
         if fill: s["background_background"] = "classic"; s["background_color"] = fill.color
+        img = next((f for f in n.style.fills if f.kind == "image" and f.asset_ref), None)
+        if img:
+            url = self.asset_urls.get(img.asset_ref, "")
+            if url:
+                s["background_background"] = "classic"
+                s["background_image"] = {"url": url, "id": ""}
+                s["background_size"] = "cover"; s["background_position"] = "center center"
+                s["min_height"] = _dim(n.box.height)
+            else: self._warn(n, "asset_unresolved", f"no file for background image {img.asset_ref!r}")
         if any(n.style.radius): s["border_radius"] = _box4(*n.style.radius)
         kids = [self._node(ir, c) for c in ir.children(n.id)]
         return {"id": eid, "elType": "container", "isInner": n.parent_id is not None, "settings": s, "elements": kids}

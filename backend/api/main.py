@@ -1,4 +1,4 @@
-import base64, binascii, hmac, os
+import base64, binascii, hmac, json, os
 from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -150,6 +150,18 @@ def _group(ws: list[dict]) -> list[dict]:
     for g in out.values():
         if g["count"] > 1: g["message"] = f"{g['message']} (and {g['count'] - 1} more like this)"
     return list(out.values())
+
+
+@app.post("/figma/raw", dependencies=[Depends(require_key)])
+def figma_raw(body: FigmaImportRequest):
+    """Download the raw Figma JSON for this link (for troubleshooting conversions). Token not stored."""
+    try:
+        key, node = parse_figma_url(body.figma_url)
+        c = make_figma_client(body.figma_token)
+        data = c.get_node(key, node) if node else c.get_file(key)
+    except FigmaError as e: raise HTTPException(400, str(e))
+    return Response(json.dumps(data), media_type="application/json",
+                    headers={"Content-Disposition": 'attachment; filename="figma-design-data.json"'})
 
 
 # ---------------------------------------------------------------- dashboard

@@ -88,6 +88,8 @@ class PreviewRenderer:
 
     def _typo(self, s: dict) -> list[str]:
         d = []
+        if s.get("_element_width") == "initial" and (w := _px(s.get("_element_custom_width"))):
+            d += [f"width:{w}", "max-width:100%"]
         fam = s.get("typography_font_family")
         if isinstance(fam, str) and _FONT.match(fam): d.append(f'font-family:"{fam}",sans-serif')
         if (v := _px(s.get("typography_font_size"))): d.append(f"font-size:{v}")
@@ -115,6 +117,10 @@ class PreviewRenderer:
                 d += ["display:grid" if s.get("container_type") == "grid" else "display:flex", "box-sizing:border-box", "width:100%"]
                 if s.get("flex_wrap") == "wrap": d.append("flex-wrap:wrap")
                 if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
+                bg = s.get("background_image") if isinstance(s.get("background_image"), dict) else {}
+                if bg and (src := self._asset_src(str(bg.get("url", "")))):
+                    d += [f'background-image:url("{src}")', "background-size:cover", "background-position:center"]
+                if (v := _px(s.get("min_height"))): d.append(f"min-height:{v}")
                 if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
             if (v := _sides(s.get("padding" + sfx))): d.append(f"padding:{v}")
             g = s.get("flex_gap" + sfx)
@@ -170,7 +176,7 @@ class PreviewRenderer:
     def render_page(self, title: str, elements: list[dict]) -> str:
         self.css = {}; self.issues = []
         body = "".join(self._el(e) for e in elements if isinstance(e, dict))
-        parts = ["*{box-sizing:border-box}body{margin:0}"]
+        parts = ["*{box-sizing:border-box}body{margin:0;overflow-wrap:break-word}.e-container>*{min-width:0}"]
         for bp, maxw in BREAKPOINTS:
             rules = self.css.get(bp, [])
             if rules: parts.append("".join(rules) if maxw is None else f"@media (max-width:{maxw}px){{{''.join(rules)}}}")

@@ -249,3 +249,63 @@ def test_api_groups_repeated_warnings(api):
     assert len(codes) == len(set(codes))
     la = next(w for w in j["warnings"] if w["code"] == "layout_approximated")
     assert la["count"] == 2 and "1 more like this" in la["message"]
+
+
+# ------------------------------------------------------------------ layers on top of shapes/photos
+def overlap_file():
+    f = figma_file(); about = f["document"]["children"][0]["children"][1]
+    about["children"] += [
+        # red rectangle with white text on top = a button drawn without Auto Layout
+        {"id": "2:10", "type": "RECTANGLE", "name": "Rectangle 5", "absoluteBoundingBox": BB(2080, 220, 260, 60),
+         "cornerRadius": 4, "fills": [{"type": "SOLID", "color": RGB(0.5, 0, 0)}], "transitionNodeID": "1:2"},
+        text("2:11", "Book a call", 2120, 236, 180, 28, color=RGB(1, 1, 1)),
+        # photo with a headline and a line of text on top of it
+        {"id": "2:20", "type": "RECTANGLE", "name": "hero photo", "absoluteBoundingBox": BB(2000, 320, 1440, 500),
+         "fills": [{"type": "IMAGE", "imageRef": "ref_photo"}]},
+        text("2:21", "Infinite Growth", 2200, 420, 900, 80, size=64, weight=800, color=RGB(1, 1, 1)),
+        text("2:22", "Media that scales", 2200, 520, 600, 30, size=20, color=RGB(1, 1, 1)),
+    ]
+    return f
+
+def test_text_on_shape_becomes_button_inside_shape():
+    r = run(client=FakeClient(overlap_file())); m = by_fid(r)
+    b = m["2:10:stack"]
+    assert b.type.value == "button" and b.text.content == "Book a call" and b.style.fills[0].color == "#800000"
+    assert b.text.color == "#FFFFFF" and b.link_page_id.startswith("pg-") and "2:11" not in m
+
+def test_text_on_photo_becomes_children_of_image_background():
+    r = run(client=FakeClient(overlap_file())); m = by_fid(r)
+    hero = m["2:20:stack"]
+    assert hero.type.value == "container" and hero.style.fills[0].kind == "image"
+    assert m["2:21"].parent_id == hero.id and m["2:22"].parent_id == hero.id
+    assert hero.layout.padding[0] == 100 and hero.layout.padding[3] == 200   # text keeps its offset on the photo
+
+def test_overlaps_render_on_top_with_background_image(tmp_path):
+    r = run(client=FakeClient(overlap_file())); st = PreviewStore(tmp_path)
+    info = st.create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    about = st.get_file(info.project_id, info.token, "about-us.html")[0].decode()
+    assert 'background-image:url("assets/img-ref_photo' in about and "min-height:500px" in about
+    assert ">Book a call</a>" in about and ".e-container>*{min-width:0}" in about
+    head, body = about.split("<body>")
+    assert body.index("Infinite Growth") > body.index("e-container")    # text is inside the photo container
+    assert not [w for w in info.warnings if w["code"] in ("asset_unresolved", "render_issue")]
+
+def test_renderer_ignores_foreign_background_urls():
+    from backend.preview.renderer import PreviewRenderer
+    el = {"id": "abcdef1", "elType": "container", "settings": {"background_image": {"url": "javascript:alert(1)"},
+          "min_height": {"unit": "px", "size": "1e9"}}, "elements": []}
+    out = PreviewRenderer({}, "https://f2e-assets.example.invalid/").render_page("t", [el])
+    assert "javascript" not in out and "background-image" not in out and "min-height" not in out
+
+def test_api_raw_figma_download_for_troubleshooting(api):
+    body = {"figma_url": "https://www.figma.com/design/AbCdEfGhIjKlMn/Acme", "figma_token": "figd_x"}
+    assert api.post("/figma/raw", json=body).status_code == 401
+    r = api.post("/figma/raw", headers={"x-api-key": "k"}, json=body)
+    assert r.status_code == 200 and r.json()["name"] == "Acme Site" and "attachment" in r.headers["content-disposition"]
+    assert "figd_x" not in r.text
+
+def test_layers_keep_their_left_offset():
+    m = by_fid(run(client=FakeClient(overlap_file())))
+    title = m["2:2"]; wrap = next(n for n in run(client=FakeClient(overlap_file())).ir.nodes if n.id == title.parent_id)
+    assert wrap.name == "Row" and wrap.layout.padding[3] == 80          # 80px in from the frame edge, as in Figma
+    assert wrap.responsive and wrap.responsive[0].layout.padding[3] == 16  # ...but only 16px on phones

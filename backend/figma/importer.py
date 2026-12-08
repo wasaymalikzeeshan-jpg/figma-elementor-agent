@@ -75,7 +75,7 @@ class ImportResult:
 
 
 class FigmaImporter:
-    def __init__(self, client: FigmaClient, file_key: str, *, max_nodes: int = 3000, max_pages: int = 30, max_renders: int = 80):
+    def __init__(self, client: FigmaClient, file_key: str, *, max_nodes: int = 3000, max_pages: int = 30, max_renders: int = 200):
         self.c, self.key = client, file_key
         self.max_nodes, self.max_pages, self.max_renders = max_nodes, max_pages, max_renders
         self.nodes: list[dict] = []; self.warnings: list[dict] = []
@@ -213,24 +213,49 @@ class FigmaImporter:
                 c = _hex(stops[0].get("color")) if stops else None
                 if c: fills.append({"kind": "solid", "color": c})
                 self._warn(n.get("id", ""), "gradient_simplified", f"Gradient on '{n.get('name', '')}' shown as a solid colour.")
-            elif t == "IMAGE":
-                self._warn(n.get("id", ""), "background_image_unsupported", f"Background image on '{n.get('name', '')}' is not exported yet.")
+            elif t == "IMAGE" and f.get("imageRef"):
+                aid = self.fill_assets.setdefault(f["imageRef"], "img-" + _safe(f["imageRef"])[:40])
+                fills.append({"kind": "image", "asset_ref": aid})
         return {"fills": fills, "radius": _radius(n)}
 
     def _split_background(self, n: dict, kids: list[dict]) -> tuple[list[dict] | None, list[dict]]:
         """Frames without Auto Layout often draw their background as a full-size first rectangle."""
         if not kids or n.get("layoutMode") in ("HORIZONTAL", "VERTICAL", "GRID"): return None, kids
         k, fb = kids[0], _box(n)
-        if k.get("type") != "RECTANGLE" or _image_ref(k): return None, kids
+        if k.get("type") != "RECTANGLE" or k.get("children"): return None, kids
         kb = _box(k)
         if fb["width"] and fb["height"] and kb["width"] * kb["height"] >= 0.95 * fb["width"] * fb["height"]:
             return _fills(k), kids[1:]
         return None, kids
 
+    def _stack(self, kids: list[dict]) -> list[dict]:
+        """Frames without Auto Layout often draw a shape or photo and put text/buttons on top of it.
+        Elementor can't overlap freely, so the shape becomes a container (its colour or image as the
+        background) and the layers on top of it become its children."""
+        def area(b): return b["width"] * b["height"]
+        def inside(b, a):
+            w = min(b["x"] + b["width"], a["x"] + a["width"]) - max(b["x"], a["x"])
+            h = min(b["y"] + b["height"], a["y"] + a["height"]) - max(b["y"], a["y"])
+            return (max(0, w) * max(0, h)) / area(b) if area(b) else 0
+        kids = list(kids)
+        for a in sorted(kids, key=lambda k: -area(_box(k))):
+            if not any(k is a for k in kids) or a.get("children") or a.get("type") not in SHAPES | {"FRAME", "INSTANCE", "COMPONENT"}: continue
+            if a.get("type") in SHAPES - {"RECTANGLE", "ELLIPSE"} and not _image_ref(a): continue
+            ab, ai = _box(a), next(i for i, k in enumerate(kids) if k is a)
+            on_top = [b for i, b in enumerate(kids) if i > ai and inside(_box(b), ab) >= 0.9 and area(_box(b)) < area(ab)]
+            if not on_top: continue
+            v = {"id": a["id"] + ":stack", "type": "FRAME", "name": a.get("name", ""), "_stack": True,
+                 "absoluteBoundingBox": a.get("absoluteBoundingBox"), "fills": a.get("fills") or [],
+                 "cornerRadius": a.get("cornerRadius"), "rectangleCornerRadii": a.get("rectangleCornerRadii"),
+                 "transitionNodeID": a.get("transitionNodeID"), "interactions": a.get("interactions"), "children": on_top}
+            kids = [v if k is a else k for k in kids if not any(k is b for b in on_top)]
+        return kids
+
     def _container(self, n: dict, parent: str, ir_type: str = "container", ir_id: str | None = None):
         nid = ir_id or "n" + _safe(n["id"])
         kids = [k for k in n.get("children") or [] if _visible(k)]
         bg, kids = self._split_background(n, kids)
+        if n.get("layoutMode") not in ("HORIZONTAL", "VERTICAL", "GRID"): kids = self._stack(kids)
         style = self._style(n, bg)  # a full-size background rectangle wins over the frame's own fill
         auto = n.get("layoutMode") in ("HORIZONTAL", "VERTICAL", "GRID")
         if auto:
@@ -250,19 +275,23 @@ class FigmaImporter:
                           "box": _box(n), "layout": layout, "style": style, **self._link(n),
                           "responsive": self._mobile(layout, [k for r in rows for k in r])}):
             return
+        fb, pl = _box(n), layout["padding"][3]
         for i, row in enumerate(rows):
-            if len(row) == 1: self._child(row[0], nid)
-            else: self._row(row, nid, f"{nid}-row{i}", _box(n))
+            off = self._bounds(row)["x"] - fb["x"] - pl
+            indent = not auto and layout["cross_align"] == "start" and off > 8
+            if len(row) == 1 and not indent: self._child(row[0], nid)
+            else: self._row(row, nid, f"{nid}-row{i}", fb, indent=round(min(off, 600), 1) if indent else 0)
 
-    def _row(self, row: list[dict], parent: str, rid: str, frame_box: dict):
+    def _row(self, row: list[dict], parent: str, rid: str, frame_box: dict, indent: float = 0):
         rb = self._bounds(row); bs = [_box(k) for k in row]
         gaps = [max(0.0, bs[i + 1]["x"] - (bs[i]["x"] + bs[i]["width"])) for i in range(len(bs) - 1)]
         mids = [b["y"] + b["height"] / 2 for b in bs]
         cross = "center" if max(mids) - min(mids) <= 4 else "start"
         spans = rb["width"] >= 0.8 * frame_box["width"] and len(row) >= 2
         centred = abs(rb["x"] + rb["width"] / 2 - (frame_box["x"] + frame_box["width"] / 2)) <= max(8, 0.03 * frame_box["width"])
+        if indent: spans = centred = False   # row keeps its distance from the left edge
         layout = {"mode": "flex", "direction": "row", "gap": round(min(200, statistics.median(gaps) if gaps else 0), 1),
-                  "padding": [0, 0, 0, 0], "main_align": "space-between" if spans else "center" if centred else "start",
+                  "padding": [0, 0, 0, indent], "main_align": "space-between" if spans else "center" if centred else "start",
                   "cross_align": cross}
         if not self._add({"id": rid, "figma_id": row[0]["id"] + ":row", "parent_id": parent, "type": "container",
                           "name": "Row", "box": rb, "layout": layout, "responsive": self._mobile(layout, row)}):
@@ -322,8 +351,11 @@ class FigmaImporter:
             texts = self._texts(n)
             if BUTTON_NAME.search(n.get("name") or "") and len(texts) == 1 and not any(_image_ref(k) for k in n.get("children") or []):
                 return self._button(n, parent, texts[0])
+            if n.get("_stack") and len(n["children"]) == 1 and n["children"][0].get("type") == "TEXT" and not _image_ref(n) \
+                    and b["height"] <= 120 and b["width"] <= 600 and any(f.get("type") == "SOLID" for f in _fills(n)):
+                return self._button(n, parent, n["children"][0])
             if _image_ref(n) and not n.get("children"): return self._image_fill(n, parent, _image_ref(n))
-            if self._all_shapes(n) and b["width"] <= 160 and b["height"] <= 160: return self._rendered(n, parent)
+            if not n.get("_stack") and self._all_shapes(n) and b["width"] <= 160 and b["height"] <= 160: return self._rendered(n, parent)
             return self._container(n, parent)
         if t in SHAPES:
             ref = _image_ref(n)

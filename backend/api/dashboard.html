@@ -75,6 +75,7 @@ summary{cursor:pointer;font-weight:600}
       <button class="primary" id="go">Convert to website</button>
       <div class="msg" id="msg"></div>
       <p class="hint" style="margin-top:12px">No Figma file handy? <button class="link" id="demo">Create a demo preview</button></p>
+      <p class="hint">Result looks wrong? <button class="link" id="raw">Download design data</button> and send it to your developer.</p>
     </div>
     <div class="card recent">
       <h2>Recent previews</h2>
@@ -198,6 +199,22 @@ summary{cursor:pointer;font-weight:600}
     try { const res = await call("/previews", DEMO); showResult(res, "Demo site"); remember(res, "Demo site"); }
     catch(e){ show("err", e.message); }
     finally { busy(false); }
+  });
+
+  // ---------- raw Figma data for troubleshooting
+  $("raw").addEventListener("click", async () => {
+    clear(); persist();
+    const url = $("furl").value.trim(), token = $("ftoken").value.trim(), key = $("appkey").value.trim();
+    if (!key || !url || !token) return show("err","Enter the app key, Figma link and token first.");
+    $("raw").disabled = true; show("info","Downloading design data from Figma…");
+    try {
+      const r = await fetch("/figma/raw", {method:"POST", headers:{"Content-Type":"application/json","x-api-key":key}, body:JSON.stringify({figma_url:url, figma_token:token})});
+      if (!r.ok) { let b=null; try{ b = await r.json(); }catch(e){} throw new Error(errorText(r.status, b)); }
+      const u = URL.createObjectURL(await r.blob());
+      const a = document.createElement("a"); a.href = u; a.download = "figma-design-data.json"; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 2000); clear();
+    } catch(e){ show("err", e.message); }
+    finally { $("raw").disabled = false; }
   });
 
   // ---------- result view
