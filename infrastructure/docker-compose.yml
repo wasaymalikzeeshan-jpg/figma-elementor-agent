@@ -1,0 +1,14 @@
+# Dev stack. WordPress services are OPTIONAL (profile wp-optional):
+#   docker compose --profile wp-optional up
+# Nothing in the main conversion pipeline needs them.
+services:
+  postgres: {image: "postgres:16", environment: {POSTGRES_PASSWORD: dev, POSTGRES_DB: f2e}, ports: ["5432:5432"]}
+  redis:    {image: "redis:7", ports: ["6379:6379"]}
+  wordpress:
+    profiles: ["wp-optional"]
+    image: wordpress:6
+    environment: {WORDPRESS_DB_HOST: wpdb, WORDPRESS_DB_USER: wp, WORDPRESS_DB_PASSWORD: wp, WORDPRESS_DB_NAME: wp}
+    volumes: ["../wordpress-connector:/var/www/html/wp-content/plugins/f2e-connector"]
+    ports: ["8080:80"]
+    depends_on: [wpdb]
+  wpdb: {profiles: ["wp-optional"], image: "mariadb:11", environment: {MARIADB_DATABASE: wp, MARIADB_USER: wp, MARIADB_PASSWORD: wp, MARIADB_ROOT_PASSWORD: root}}

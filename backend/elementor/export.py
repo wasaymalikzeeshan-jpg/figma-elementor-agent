@@ -1,0 +1,50 @@
+"""Export package: Elementor template JSON per page + assets + manifest + import guide.
+
+Uses Elementor's template file shape (version/title/type/content/page_settings). NOT yet verified by
+importing into a real Elementor install.
+"""
+from __future__ import annotations
+import hashlib, io, json, zipfile
+from .generator import ASSET_BASE, Page
+from .profiles import ElementorProfile
+
+TEMPLATE_VERSION = "0.4"
+
+IMPORT_GUIDE = """# Importing this package into WordPress + Elementor
+No WordPress connection was used to create this package.
+
+1. Upload every file in `assets/` to the Media Library or a folder under wp-content/uploads.
+2. Image URLs in the templates start with `{base}`. Replace that prefix with the real URL of
+   the uploaded files BEFORE importing (e.g. WP-CLI `wp search-replace`, or edit the JSON).
+   `f2e-manifest.json` lists every asset and its sha256.
+3. In WordPress: Templates > Saved Templates > Import Templates, and select each file in `templates/`.
+4. Insert the saved template into a page ("Add Template" in the Elementor editor).
+5. Links between pages use paths such as `/about/`; create pages with matching slugs.
+Target Elementor version: {version}. Review `warnings` in the manifest before publishing.
+"""
+
+
+def build_template(page: Page, title: str) -> dict:
+    return {"version": TEMPLATE_VERSION, "title": f"{title} - {page.title}", "type": "page",
+            "content": page.elements, "page_settings": []}
+
+
+def build_package(pages: list[Page], assets: dict[str, bytes], warnings: list[dict],
+                  profile: ElementorProfile, title: str) -> bytes:
+    buf = io.BytesIO()
+    files = {f"templates/{p.slug}.json": json.dumps(build_template(p, title), indent=2, ensure_ascii=False).encode() for p in pages}
+    for name, data in assets.items(): files[f"assets/{name}"] = data
+    manifest = {
+        "generator": "figma-elementor-agent", "title": title,
+        "elementor_target": ".".join(map(str, profile.version)),
+        "asset_base_placeholder": ASSET_BASE,
+        "pages": [{"slug": p.slug, "title": p.title, "link_path": p.path, "template": f"templates/{p.slug}.json"} for p in pages],
+        "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()},
+        "warnings": warnings,
+        "not_included": ["global design settings", "custom CSS", "Elementor Kit manifest", "web fonts"],
+    }
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for k, v in files.items(): z.writestr(k, v)
+        z.writestr("f2e-manifest.json", json.dumps(manifest, indent=2))
+        z.writestr("IMPORT.md", IMPORT_GUIDE.format(base=ASSET_BASE, version=manifest["elementor_target"]))
+    return buf.getvalue()

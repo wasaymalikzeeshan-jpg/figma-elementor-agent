@@ -1,0 +1,385 @@
+"""Figma file JSON -> Design IR (+ asset bytes).
+
+Mapping rules (deliberately simple and honest; every approximation adds a warning):
+  * Each top-level frame on the chosen Figma page becomes one website page.
+  * Auto Layout frames -> flex containers with the real direction/gap/padding/alignment.
+  * Frames WITHOUT Auto Layout -> children are grouped into rows by position and stacked
+    vertically (warning "layout_approximated"); Elementor has no free positioning.
+  * TEXT -> text (>= 24px becomes a heading in the generator).
+  * Frames/instances named like "button"/"btn"/"cta" with one text inside -> button.
+    Prototype "navigate to" links to another page frame become page links.
+  * Image fills -> image widgets (bytes downloaded from Figma).
+  * Vectors/shapes/icons -> rasterised to PNG by Figma and used as images.
+"""
+from __future__ import annotations
+import re, statistics
+from dataclasses import dataclass, field
+from backend.design_ir.schema import DesignIR
+from .client import FigmaClient, FigmaError
+
+CONTAINERS = {"FRAME", "GROUP", "COMPONENT", "COMPONENT_SET", "INSTANCE", "SECTION"}
+SHAPES = {"VECTOR", "BOOLEAN_OPERATION", "STAR", "REGULAR_POLYGON", "ELLIPSE", "LINE", "RECTANGLE"}
+SILENT_SKIP = {"SLICE"}
+BUTTON_NAME = re.compile(r"(button|btn|\bcta\b)", re.I)
+JUSTIFY = {"MIN": "start", "CENTER": "center", "MAX": "end", "SPACE_BETWEEN": "space-between"}
+ALIGN = {"MIN": "start", "CENTER": "center", "MAX": "end", "BASELINE": "start", "STRETCH": "stretch"}
+TEXT_ALIGN = {"LEFT": "left", "CENTER": "center", "RIGHT": "right", "JUSTIFIED": "justify"}
+
+
+def _safe(s: str) -> str: return re.sub(r"[^A-Za-z0-9_-]", "-", str(s))[:60]
+def _visible(n: dict) -> bool: return n.get("visible", True) is not False
+
+
+def _hex(c: dict | None, opacity: float = 1.0) -> str | None:
+    if not isinstance(c, dict): return None
+    try:
+        r, g, b = (max(0, min(255, round(float(c.get(k, 0)) * 255))) for k in "rgb")
+        a = max(0.0, min(1.0, float(c.get("a", 1)) * float(opacity)))
+    except (TypeError, ValueError): return None
+    out = f"#{r:02X}{g:02X}{b:02X}"
+    return out + f"{round(a * 255):02X}" if a < 0.995 else out
+
+
+def _box(n: dict) -> dict:
+    b = n.get("absoluteBoundingBox") or {}
+    f = lambda k: float(b.get(k) or 0)
+    return {"x": f("x"), "y": f("y"), "width": max(0.0, f("width")), "height": max(0.0, f("height"))}
+
+
+def _fills(n: dict) -> list[dict]:
+    return [f for f in (n.get("fills") or []) if isinstance(f, dict) and f.get("visible", True) is not False]
+
+
+def _image_ref(n: dict) -> str | None:
+    return next((f.get("imageRef") for f in _fills(n) if f.get("type") == "IMAGE" and f.get("imageRef")), None)
+
+
+def _radius(n: dict) -> list[float]:
+    rr = n.get("rectangleCornerRadii")
+    if isinstance(rr, list) and len(rr) == 4: return [float(v or 0) for v in rr]
+    r = float(n.get("cornerRadius") or 0); return [r, r, r, r]
+
+
+def _font(name) -> str:
+    s = re.sub(r"[^A-Za-z0-9 _-]", "", str(name or "")).strip()[:64]
+    return s or "Arial"
+
+
+@dataclass
+class ImportResult:
+    ir: DesignIR
+    assets: dict[str, bytes]
+    warnings: list[dict]
+    title: str
+    pages: list[str] = field(default_factory=list)
+
+
+class FigmaImporter:
+    def __init__(self, client: FigmaClient, file_key: str, *, max_nodes: int = 3000, max_pages: int = 30, max_renders: int = 80):
+        self.c, self.key = client, file_key
+        self.max_nodes, self.max_pages, self.max_renders = max_nodes, max_pages, max_renders
+        self.nodes: list[dict] = []; self.warnings: list[dict] = []
+        self.page_ids: dict[str, str] = {}        # figma frame id -> IR page id
+        self.fill_assets: dict[str, str] = {}     # imageRef -> asset id
+        self.render_assets: dict[str, str] = {}   # figma node id -> asset id
+        self._truncated = False
+
+    # ---------------------------------------------------------------- helpers
+    def _warn(self, node: str, code: str, msg: str): self.warnings.append({"node": node, "code": code, "message": msg})
+
+    def _add(self, d: dict) -> bool:
+        if len(self.nodes) >= self.max_nodes:
+            if not self._truncated:
+                self._truncated = True
+                self._warn("", "too_many_layers", f"Design has more than {self.max_nodes} layers; the rest were skipped.")
+            return False
+        self.nodes.append(d); return True
+
+    def _link(self, n: dict) -> dict:
+        targets = [n.get("transitionNodeID")]
+        for it in n.get("interactions") or []:
+            for a in (it or {}).get("actions") or []:
+                if isinstance(a, dict) and a.get("navigation") in ("NAVIGATE", None): targets.append(a.get("destinationId"))
+        for t in targets:
+            if t and t in self.page_ids: return {"link_page_id": self.page_ids[t]}
+        return {}
+
+    def _texts(self, n: dict) -> list[dict]:
+        out = []
+        for k in n.get("children") or []:
+            if not _visible(k): continue
+            if k.get("type") == "TEXT": out.append(k)
+            else: out += self._texts(k)
+        return out
+
+    def _all_shapes(self, n: dict) -> bool:
+        kids = [k for k in n.get("children") or [] if _visible(k)]
+        return bool(kids) and all(k.get("type") in SHAPES and not _image_ref(k) or
+                                  (k.get("type") in CONTAINERS and self._all_shapes(k)) for k in kids)
+
+    # ---------------------------------------------------------------- choose pages
+    def _page_frames(self, node_id: str | None) -> tuple[list[dict], str]:
+        if node_id:
+            d = self.c.get_node(self.key, node_id); doc = d["document"]
+            if doc.get("type") == "CANVAS": frames, title = doc.get("children") or [], doc.get("name") or d["name"]
+            elif doc.get("type") in CONTAINERS: frames, title = [doc], doc.get("name") or d["name"]
+            else: raise FigmaError("That link points to a single layer. Link to a frame or a page instead.")
+        else:
+            f = self.c.get_file(self.key)
+            canvases = [c for c in (f.get("document") or {}).get("children") or [] if c.get("type") == "CANVAS"]
+            canvas = next((c for c in canvases if any(k.get("type") in CONTAINERS for k in c.get("children") or [])), None)
+            if not canvas: raise FigmaError("No frames found in this Figma file.")
+            others = [c.get("name", "") for c in canvases if c is not canvas]
+            if others:
+                self._warn("", "other_figma_pages", f"Imported Figma page '{canvas.get('name')}' only. "
+                           f"To import another page, copy a link to it. Other pages: {', '.join(others[:8])}")
+            frames, title = canvas.get("children") or [], f.get("name") or "Figma import"
+        out = []
+        for fr in frames:
+            if not _visible(fr): continue
+            if fr.get("type") == "SECTION": out += [k for k in fr.get("children") or [] if _visible(k) and k.get("type") in CONTAINERS - {"SECTION"}]
+            elif fr.get("type") in CONTAINERS: out.append(fr)
+        if not out: raise FigmaError("No frames found to import. Put your website screens in frames.")
+        if len(out) > self.max_pages:
+            self._warn("", "too_many_pages", f"{len(out)} frames found; only the first {self.max_pages} were imported.")
+            out = out[:self.max_pages]
+        return out, title
+
+    # ---------------------------------------------------------------- layout
+    def _rows(self, kids: list[dict]) -> list[list[dict]]:
+        rows: list[list[dict]] = []
+        for k in sorted(kids, key=lambda n: (_box(n)["y"], _box(n)["x"])):
+            b = _box(k)
+            if rows:
+                last = rows[-1]; top = min(_box(n)["y"] for n in last); bot = max(_box(n)["y"] + _box(n)["height"] for n in last)
+                overlap = min(bot, b["y"] + b["height"]) - max(top, b["y"])
+                if overlap > 0.5 * min(b["height"] or 1, (bot - top) or 1): last.append(k); continue
+            rows.append([k])
+        return [sorted(r, key=lambda n: _box(n)["x"]) for r in rows]
+
+    def _bounds(self, ns: list[dict]) -> dict:
+        bs = [_box(n) for n in ns]
+        x = min(b["x"] for b in bs); y = min(b["y"] for b in bs)
+        return {"x": x, "y": y, "width": max(b["x"] + b["width"] for b in bs) - x, "height": max(b["y"] + b["height"] for b in bs) - y}
+
+    def _approx_layout(self, frame_box: dict, rows: list[list[dict]]) -> dict:
+        rb = [self._bounds(r) for r in rows]
+        gaps = [max(0.0, rb[i + 1]["y"] - (rb[i]["y"] + rb[i]["height"])) for i in range(len(rb) - 1)]
+        top = rb[0]["y"] - frame_box["y"] if rb else 0
+        bottom = frame_box["y"] + frame_box["height"] - (rb[-1]["y"] + rb[-1]["height"]) if rb else 0
+        left = min((b["x"] for b in rb), default=frame_box["x"]) - frame_box["x"]
+        right = frame_box["x"] + frame_box["width"] - max((b["x"] + b["width"] for b in rb), default=frame_box["x"])
+        cx = frame_box["x"] + frame_box["width"] / 2
+        centred = bool(rb) and all(abs(b["x"] + b["width"] / 2 - cx) <= max(8, 0.03 * frame_box["width"]) for b in rb) \
+            and any(b["width"] < 0.9 * frame_box["width"] for b in rb)
+        clamp = lambda v, hi=400: round(max(0.0, min(hi, v)), 1)
+        return {"mode": "flex", "direction": "column", "gap": clamp(statistics.median(gaps) if gaps else 0, 200),
+                "padding": [clamp(top), clamp(right), clamp(bottom), clamp(left)],
+                "main_align": "start", "cross_align": "center" if centred else "start"}
+
+    def _mobile(self, L: dict, kids: list[dict]) -> list[dict]:
+        """Figma designs are usually desktop-only, so phones get an inferred layout (flagged as inferred):
+        side padding shrinks to 16px, and rows too wide for a phone stack vertically."""
+        p = list(L["padding"]); m = dict(L, padding=[min(p[0], 48), min(p[1], 16), min(p[2], 48), min(p[3], 16)])
+        wide = L["direction"] == "row" and L["mode"] == "flex" and \
+            sum(_box(k)["width"] for k in kids) + L["gap"] * max(0, len(kids) - 1) > 420
+        if wide: m.update(direction="column", main_align="start", cross_align="stretch" if L["cross_align"] == "stretch" else L["cross_align"])
+        if m == L: return []
+        return [{"breakpoint": "mobile", "layout": m, "inferred": True}]
+
+    def _auto_layout(self, n: dict) -> dict:
+        mode = n.get("layoutMode")
+        f = lambda k: max(0.0, float(n.get(k) or 0))
+        L = {"mode": "flex", "direction": "row" if mode == "HORIZONTAL" else "column", "gap": f("itemSpacing"),
+             "padding": [f("paddingTop"), f("paddingRight"), f("paddingBottom"), f("paddingLeft")],
+             "main_align": JUSTIFY.get(n.get("primaryAxisAlignItems"), "start"),
+             "cross_align": ALIGN.get(n.get("counterAxisAlignItems"), "start")}
+        if mode == "GRID":
+            L.update(mode="grid", grid_columns=max(1, int(n.get("gridColumnCount") or 2)))
+        if n.get("layoutWrap") == "WRAP" and mode == "HORIZONTAL":
+            self._warn(n.get("id", ""), "wrap_layout", "Wrapping Auto Layout is shown as a single row.")
+        return L
+
+    # ---------------------------------------------------------------- nodes
+    def _style(self, n: dict, extra_fills: list[dict] | None = None) -> dict:
+        fills = []
+        for f in (extra_fills if extra_fills is not None else _fills(n)):
+            t = f.get("type")
+            if t == "SOLID":
+                c = _hex(f.get("color"), f.get("opacity", 1))
+                if c: fills.append({"kind": "solid", "color": c})
+            elif t and t.startswith("GRADIENT"):
+                stops = f.get("gradientStops") or []
+                c = _hex(stops[0].get("color")) if stops else None
+                if c: fills.append({"kind": "solid", "color": c})
+                self._warn(n.get("id", ""), "gradient_simplified", f"Gradient on '{n.get('name', '')}' shown as a solid colour.")
+            elif t == "IMAGE":
+                self._warn(n.get("id", ""), "background_image_unsupported", f"Background image on '{n.get('name', '')}' is not exported yet.")
+        return {"fills": fills, "radius": _radius(n)}
+
+    def _split_background(self, n: dict, kids: list[dict]) -> tuple[list[dict] | None, list[dict]]:
+        """Frames without Auto Layout often draw their background as a full-size first rectangle."""
+        if not kids or n.get("layoutMode") in ("HORIZONTAL", "VERTICAL", "GRID"): return None, kids
+        k, fb = kids[0], _box(n)
+        if k.get("type") != "RECTANGLE" or _image_ref(k): return None, kids
+        kb = _box(k)
+        if fb["width"] and fb["height"] and kb["width"] * kb["height"] >= 0.95 * fb["width"] * fb["height"]:
+            return _fills(k), kids[1:]
+        return None, kids
+
+    def _container(self, n: dict, parent: str, ir_type: str = "container", ir_id: str | None = None):
+        nid = ir_id or "n" + _safe(n["id"])
+        kids = [k for k in n.get("children") or [] if _visible(k)]
+        bg, kids = self._split_background(n, kids)
+        style = self._style(n, bg)  # a full-size background rectangle wins over the frame's own fill
+        auto = n.get("layoutMode") in ("HORIZONTAL", "VERTICAL", "GRID")
+        if auto:
+            layout = self._auto_layout(n)
+            flow = [k for k in kids if k.get("layoutPositioning") != "ABSOLUTE"]
+            if len(flow) != len(kids):
+                self._warn(n["id"], "absolute_child", f"Absolutely positioned layers in '{n.get('name', '')}' were placed at the end.")
+                flow += [k for k in kids if k.get("layoutPositioning") == "ABSOLUTE"]
+            rows = [[k] for k in flow]
+        else:
+            rows = self._rows(kids)
+            layout = self._approx_layout(_box(n), rows)
+            if len(kids) > 1:
+                self._warn(n["id"], "layout_approximated",
+                           f"'{n.get('name', '')}' has no Auto Layout; layers were stacked by position. Use Auto Layout in Figma for exact results.")
+        if not self._add({"id": nid, "figma_id": n["id"], "parent_id": parent, "type": ir_type, "name": n.get("name", ""),
+                          "box": _box(n), "layout": layout, "style": style, **self._link(n),
+                          "responsive": self._mobile(layout, [k for r in rows for k in r])}):
+            return
+        for i, row in enumerate(rows):
+            if len(row) == 1: self._child(row[0], nid)
+            else: self._row(row, nid, f"{nid}-row{i}", _box(n))
+
+    def _row(self, row: list[dict], parent: str, rid: str, frame_box: dict):
+        rb = self._bounds(row); bs = [_box(k) for k in row]
+        gaps = [max(0.0, bs[i + 1]["x"] - (bs[i]["x"] + bs[i]["width"])) for i in range(len(bs) - 1)]
+        mids = [b["y"] + b["height"] / 2 for b in bs]
+        cross = "center" if max(mids) - min(mids) <= 4 else "start"
+        spans = rb["width"] >= 0.8 * frame_box["width"] and len(row) >= 2
+        centred = abs(rb["x"] + rb["width"] / 2 - (frame_box["x"] + frame_box["width"] / 2)) <= max(8, 0.03 * frame_box["width"])
+        layout = {"mode": "flex", "direction": "row", "gap": round(min(200, statistics.median(gaps) if gaps else 0), 1),
+                  "padding": [0, 0, 0, 0], "main_align": "space-between" if spans else "center" if centred else "start",
+                  "cross_align": cross}
+        if not self._add({"id": rid, "figma_id": row[0]["id"] + ":row", "parent_id": parent, "type": "container",
+                          "name": "Row", "box": rb, "layout": layout, "responsive": self._mobile(layout, row)}):
+            return
+        for k in row: self._child(k, rid)
+
+    def _text(self, n: dict, parent: str):
+        content = str(n.get("characters") or "")
+        if not content.strip(): return
+        st = n.get("style") or {}
+        color = next((_hex(f.get("color"), f.get("opacity", 1)) for f in _fills(n) if f.get("type") == "SOLID"), None)
+        w = int(round(float(st.get("fontWeight") or 400) / 100.0) * 100)
+        lh = st.get("lineHeightPx"); ls = st.get("letterSpacing")
+        text = {"content": content, "font_family": _font(st.get("fontFamily")),
+                "font_size": float(st.get("fontSize") or 16) or 16, "font_weight": max(100, min(900, w)),
+                "line_height": round(float(lh), 2) if lh else None,
+                "letter_spacing": round(float(ls), 2) if ls else None,
+                "color": color, "align": TEXT_ALIGN.get(st.get("textAlignHorizontal"), "left")}
+        if n.get("characterStyleOverrides") and any(n["characterStyleOverrides"]):
+            self._warn(n["id"], "mixed_text_styles", f"Text '{content[:30]}' has mixed styles; the main style was used.")
+        self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "text",
+                   "name": n.get("name", ""), "box": _box(n), "text": text})
+
+    def _button(self, n: dict, parent: str, t: dict):
+        st = t.get("style") or {}
+        color = next((_hex(f.get("color"), f.get("opacity", 1)) for f in _fills(t) if f.get("type") == "SOLID"), None)
+        kids = [k for k in n.get("children") or [] if _visible(k)]
+        bg, _ = self._split_background(n, kids)
+        style = self._style(n, bg)
+        link = self._link(n) or self._link(t)
+        url = (st.get("hyperlink") or {}).get("url") if (st.get("hyperlink") or {}).get("type") == "URL" else None
+        if not link and url and re.match(r"^(https?://|mailto:|#)", url): link = {"link_url": url}
+        self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "button",
+                   "name": n.get("name", ""), "box": _box(n), "style": style, **link,
+                   "text": {"content": str(t.get("characters") or n.get("name") or "Button"),
+                            "font_family": _font(st.get("fontFamily")), "font_size": float(st.get("fontSize") or 16) or 16,
+                            "font_weight": max(100, min(900, int(round(float(st.get("fontWeight") or 400) / 100.0) * 100))),
+                            "color": color, "align": "center"}})
+
+    def _image_fill(self, n: dict, parent: str, ref: str):
+        aid = self.fill_assets.setdefault(ref, "img-" + _safe(ref)[:40])
+        self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "image",
+                   "name": n.get("name", ""), "box": _box(n), "asset_ref": aid, "style": {"radius": _radius(n)}})
+
+    def _rendered(self, n: dict, parent: str):
+        if len(self.render_assets) >= self.max_renders:
+            self._warn(n["id"], "too_many_graphics", f"Graphic '{n.get('name', '')}' skipped (limit {self.max_renders}).")
+            return
+        aid = self.render_assets.setdefault(n["id"], "gfx-" + _safe(n["id"]))
+        self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "image",
+                   "name": n.get("name", ""), "box": _box(n), "asset_ref": aid})
+
+    def _child(self, n: dict, parent: str):
+        t = n.get("type"); b = _box(n)
+        if t == "TEXT": return self._text(n, parent)
+        if t in CONTAINERS:
+            texts = self._texts(n)
+            if BUTTON_NAME.search(n.get("name") or "") and len(texts) == 1 and not any(_image_ref(k) for k in n.get("children") or []):
+                return self._button(n, parent, texts[0])
+            if _image_ref(n) and not n.get("children"): return self._image_fill(n, parent, _image_ref(n))
+            if self._all_shapes(n) and b["width"] <= 160 and b["height"] <= 160: return self._rendered(n, parent)
+            return self._container(n, parent)
+        if t in SHAPES:
+            ref = _image_ref(n)
+            if ref: return self._image_fill(n, parent, ref)
+            if b["width"] < 1 and b["height"] < 1: return
+            return self._rendered(n, parent)
+        if t not in SILENT_SKIP:
+            self._warn(n.get("id", ""), "unsupported_layer", f"Layer '{n.get('name', '')}' ({t}) is not supported and was skipped.")
+
+    # ---------------------------------------------------------------- assets
+    def _fetch_assets(self) -> tuple[list[dict], dict[str, bytes]]:
+        assets: list[dict] = []; data: dict[str, bytes] = {}
+
+        def put(aid: str, key: str, blob: bytes | None):
+            kind = "png" if blob and blob.startswith(b"\x89PNG\r\n\x1a\n") else "jpg" if blob and blob.startswith(b"\xff\xd8\xff") else None
+            if blob and not kind: self._warn(aid, "image_format", "Image is not PNG/JPG (e.g. GIF/WebP) and was left out.")
+            assets.append({"id": aid, "kind": kind or "png", "storage_key": key})
+            if kind: data[aid] = blob
+
+        if self.fill_assets:
+            urls = self.c.image_fills(self.key)
+            for ref, aid in self.fill_assets.items():
+                blob = None
+                if urls.get(ref):
+                    try: blob = self.c.download(urls[ref])
+                    except FigmaError as e: self._warn(aid, "image_download_failed", str(e))
+                put(aid, f"figma-fill:{ref}", blob)
+        if self.render_assets:
+            urls = self.c.render_nodes(self.key, list(self.render_assets))
+            for fid, aid in self.render_assets.items():
+                blob = None
+                if urls.get(fid):
+                    try: blob = self.c.download(urls[fid])
+                    except FigmaError as e: self._warn(aid, "image_download_failed", str(e))
+                put(aid, f"figma-render:{fid}", blob)
+        return assets, data
+
+    # ---------------------------------------------------------------- entry
+    def run(self, node_id: str | None = None) -> ImportResult:
+        frames, title = self._page_frames(node_id)
+        names: list[str] = []
+        for fr in frames: self.page_ids[fr["id"]] = "pg-" + _safe(fr["id"])
+        for fr in frames:
+            pid = self.page_ids[fr["id"]]; names.append(fr.get("name") or pid)
+            self._add({"id": pid, "figma_id": fr["id"], "type": "page", "name": fr.get("name") or pid, "box": _box(fr)})
+            self._container(fr, pid, ir_type="section", ir_id="body-" + _safe(fr["id"]))
+        assets, data = self._fetch_assets()
+        try:
+            ir = DesignIR.model_validate({"project_id": self.key, "source_file_key": self.key, "fidelity": "structured",
+                                          "nodes": self.nodes, "assets": assets})
+        except ValueError as e:
+            raise FigmaError(f"The design couldn't be converted: {str(e)[:300]}")
+        return ImportResult(ir, data, self.warnings, title, names)
+
+
+def import_figma(url: str, token: str, client: FigmaClient | None = None) -> ImportResult:
+    from .client import parse_figma_url
+    key, node = parse_figma_url(url)
+    return FigmaImporter(client or FigmaClient(token), key).run(node)

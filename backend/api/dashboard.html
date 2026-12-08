@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Figma → Elementor Agent</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#14161a;--muted:#5d6470;--line:#e3e6ea;--accent:#2f5bea;--accent-ink:#fff;--warn:#9a5b00;--warn-bg:#fff6e5;--err:#b42318;--err-bg:#fdecea;--ok:#127a3e}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink)}
+header{background:var(--card);border-bottom:1px solid var(--line)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 20px}
+header .wrap{display:flex;align-items:center;justify-content:space-between;height:60px}
+h1{font-size:18px;margin:0;font-weight:650}
+h2{font-size:16px;margin:0 0 12px;font-weight:650}
+main.wrap{padding:24px 20px 60px;display:grid;grid-template-columns:360px 1fr;gap:20px;align-items:start}
+@media (max-width:900px){main.wrap{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin-bottom:20px}
+label{display:block;font-weight:600;font-size:13px;margin:12px 0 4px}
+input[type=text],input[type=password],input[type=url]{width:100%;padding:9px 11px;border:1px solid #cfd4da;border-radius:7px;font:inherit;background:#fff}
+input:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
+.hint{font-size:12.5px;color:var(--muted);margin:4px 0 0}
+.check{display:flex;gap:8px;align-items:center;font-size:13px;margin-top:10px;font-weight:400}
+button,.btn{appearance:none;border:1px solid #cfd4da;background:#fff;color:var(--ink);padding:9px 14px;border-radius:7px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);width:100%;justify-content:center;margin-top:16px;padding:11px}
+button:disabled{opacity:.6;cursor:wait}
+button.link{border:none;background:none;color:var(--accent);padding:0;font-weight:500}
+.msg{margin-top:12px;padding:10px 12px;border-radius:7px;font-size:13.5px;display:none}
+.msg.err{display:block;background:var(--err-bg);color:var(--err)}
+.msg.info{display:block;background:#eef3ff;color:#1d3d9a}
+.empty{color:var(--muted);text-align:center;padding:60px 20px}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
+.seg{display:inline-flex;border:1px solid #cfd4da;border-radius:7px;overflow:hidden}
+.seg button{border:none;border-radius:0;padding:7px 12px;font-weight:500}
+.seg button[aria-pressed=true]{background:var(--ink);color:#fff}
+.pages{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.pages button{padding:5px 10px;font-weight:500;font-size:13px}
+.pages button[aria-pressed=true]{border-color:var(--ink);background:#f0f1f3}
+.stage{background:#e9ebee;border-radius:8px;overflow:hidden;position:relative}
+.stage iframe{border:0;background:#fff;transform-origin:0 0;position:absolute;top:0;left:50%}
+.meta{font-size:12.5px;color:var(--muted);margin-top:8px}
+details{margin-top:14px}
+summary{cursor:pointer;font-weight:600}
+.warn{background:var(--warn-bg);color:var(--warn);padding:8px 10px;border-radius:6px;margin-top:6px;font-size:13px}
+.recent li{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid var(--line);font-size:13.5px}
+.recent ul{list-style:none;margin:0;padding:0}
+.recent .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.status{font-size:13px;color:var(--muted)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#aaa;margin-right:6px}
+.dot.ok{background:var(--ok)}
+</style>
+</head>
+<body>
+<header><div class="wrap"><h1>Figma → Elementor Agent</h1><span class="status" id="health"><span class="dot"></span>Checking server…</span></div></header>
+<main class="wrap">
+  <section>
+    <div class="card">
+      <h2>1. App key</h2>
+      <label for="appkey">App key (F2E_API_KEY)</label>
+      <input id="appkey" type="password" autocomplete="off" placeholder="Paste the key from your hosting settings">
+      <p class="hint">Only people with this key can create previews.</p>
+    </div>
+    <div class="card">
+      <h2>2. Import from Figma</h2>
+      <label for="furl">Figma link</label>
+      <input id="furl" type="url" placeholder="https://www.figma.com/design/…">
+      <p class="hint">Link to the whole file (imports every frame on its first page) or right-click a frame → Copy link to import just that frame.</p>
+      <label for="ftoken">Figma access token</label>
+      <input id="ftoken" type="password" autocomplete="off" placeholder="figd_…">
+      <p class="hint">Figma → Settings → Security → Personal access tokens. Give it “File content: Read-only”. It is sent to your server for this import only and never saved there.</p>
+      <label for="ftitle">Preview title (optional)</label>
+      <input id="ftitle" type="text" maxlength="120">
+      <label class="check"><input id="remember" type="checkbox"> Remember key and token in this browser</label>
+      <button class="primary" id="go">Convert to website</button>
+      <div class="msg" id="msg"></div>
+      <p class="hint" style="margin-top:12px">No Figma file handy? <button class="link" id="demo">Create a demo preview</button></p>
+    </div>
+    <div class="card recent">
+      <h2>Recent previews</h2>
+      <ul id="recent"></ul>
+      <p class="hint" id="recent-empty">Nothing yet.</p>
+    </div>
+  </section>
+
+  <section class="card" id="result">
+    <div class="empty" id="empty">Your website preview will appear here.</div>
+    <div id="view" hidden>
+      <div class="toolbar">
+        <h2 id="rtitle" style="margin:0"></h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <div class="seg" role="group" aria-label="Device">
+            <button data-w="1440" data-h="900" aria-pressed="true">Desktop</button>
+            <button data-w="820" data-h="1100" aria-pressed="false">Tablet</button>
+            <button data-w="390" data-h="844" aria-pressed="false">Mobile</button>
+          </div>
+          <a class="btn" id="open" target="_blank" rel="noopener">Open ↗</a>
+          <button id="zip">Download Elementor ZIP</button>
+        </div>
+      </div>
+      <div class="pages" id="pages"></div>
+      <div class="stage" id="stage"><iframe id="frame" title="Website preview"></iframe></div>
+      <p class="meta" id="meta"></p>
+      <details id="wbox"><summary id="wsum"></summary><div id="wlist"></div></details>
+    </div>
+  </section>
+</main>
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const store = {
+    get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
+    set(k,v){ try { localStorage.setItem(k,v); } catch(e){} },
+    del(k){ try { localStorage.removeItem(k); } catch(e){} }
+  };
+  let current = null, device = {w:1440,h:900}, page = "";
+
+  // ---------- remembered settings
+  if (store.get("f2e_remember") === "1") {
+    $("remember").checked = true;
+    $("appkey").value = store.get("f2e_key") || "";
+    $("ftoken").value = store.get("f2e_ftoken") || "";
+  }
+  function persist(){
+    if ($("remember").checked) {
+      store.set("f2e_remember","1"); store.set("f2e_key",$("appkey").value); store.set("f2e_ftoken",$("ftoken").value);
+    } else { ["f2e_remember","f2e_key","f2e_ftoken"].forEach(store.del); }
+  }
+  $("remember").addEventListener("change", persist);
+
+  // ---------- health
+  fetch("/health").then(r => r.ok ? r.json() : Promise.reject()).then(() => {
+    $("health").innerHTML = '<span class="dot ok"></span>Server online';
+  }).catch(() => { $("health").innerHTML = '<span class="dot"></span>Server not reachable'; });
+
+  // ---------- messages
+  function show(kind, text){ const m = $("msg"); m.className = "msg " + kind; m.textContent = text; }
+  function clear(){ $("msg").className = "msg"; $("msg").textContent = ""; }
+  function errorText(status, body){
+    let d = body && body.detail;
+    if (Array.isArray(d)) d = d.map(x => (x.loc ? x.loc.slice(1).join(" › ") + ": " : "") + x.msg).join("; ");
+    else if (d && typeof d === "object") d = JSON.stringify(d);
+    if (status === 401) return "The app key is wrong.";
+    if (status === 503) return "The server has no app key set yet (F2E_API_KEY).";
+    return d || ("Request failed (HTTP " + status + ").");
+  }
+  async function call(path, payload){
+    const key = $("appkey").value.trim();
+    if (!key) throw new Error("Enter the app key first.");
+    const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json","x-api-key":key}, body:JSON.stringify(payload)});
+    let body = null; try { body = await r.json(); } catch(e){}
+    if (!r.ok) throw new Error(errorText(r.status, body));
+    return body;
+  }
+  function busy(on, label){
+    $("go").disabled = on; $("demo").disabled = on;
+    $("go").textContent = on ? (label || "Working…") : "Convert to website";
+  }
+
+  // ---------- import
+  $("go").addEventListener("click", async () => {
+    clear(); persist();
+    const url = $("furl").value.trim(), token = $("ftoken").value.trim();
+    if (!url) return show("err","Paste a Figma link.");
+    if (!token) return show("err","Paste your Figma access token.");
+    busy(true, "Reading your Figma file…");
+    show("info","Reading the design and building the website. Large files can take up to a minute.");
+    try {
+      const body = {figma_url:url, figma_token:token};
+      if ($("ftitle").value.trim()) body.title = $("ftitle").value.trim();
+      const res = await call("/figma/import", body);
+      clear(); showResult(res, res.title); remember(res, res.title);
+    } catch(e){ show("err", e.message); }
+    finally { busy(false); }
+  });
+
+  // ---------- demo (no Figma needed)
+  const T = (id,p,txt,size,weight,color,align) => ({id, figma_id:"d-"+id, parent_id:p, type:"text", box:{x:0,y:0,width:800,height:size*1.4},
+    text:{content:txt, font_family:"Arial", font_size:size, font_weight:weight, color, align}});
+  const DEMO = {ir:{project_id:"demo", source_file_key:"demo", fidelity:"structured", nodes:[
+    {id:"pg-home", figma_id:"d-1", type:"page", name:"Home", box:{x:0,y:0,width:1440,height:900}},
+    {id:"hero", figma_id:"d-2", parent_id:"pg-home", type:"section", box:{x:0,y:0,width:1440,height:600},
+     layout:{mode:"flex",direction:"column",gap:24,padding:[120,40,120,40],main_align:"center",cross_align:"center"},
+     style:{fills:[{kind:"solid",color:"#1E293B"}]}},
+    T("t1","hero","Welcome to My Website",56,700,"#FFFFFF","center"),
+    T("t2","hero","This website was created with the Figma to Elementor agent.",20,400,"#CBD5E1","center"),
+    {id:"cta", figma_id:"d-3", parent_id:"hero", type:"button", box:{x:0,y:0,width:200,height:56}, link_page_id:"pg-about",
+     text:{content:"About us", font_family:"Arial", font_size:18, font_weight:600, color:"#FFFFFF", align:"center"},
+     style:{fills:[{kind:"solid",color:"#2563EB"}], radius:[8,8,8,8]}},
+    {id:"pg-about", figma_id:"d-4", type:"page", name:"About", box:{x:0,y:0,width:1440,height:900}},
+    {id:"about", figma_id:"d-5", parent_id:"pg-about", type:"section", box:{x:0,y:0,width:1440,height:400},
+     layout:{mode:"flex",direction:"column",gap:16,padding:[80,40,80,40],main_align:"start",cross_align:"start"}},
+    T("t3","about","About Us",40,700,"#111827","left"),
+    T("t4","about","This second page shows that navigation between pages works.",18,400,"#374151","left")
+  ], assets:[], warnings:[]}, title:"Demo site", elementor_version:"3.28.0", assets_b64:{}};
+  $("demo").addEventListener("click", async () => {
+    clear(); persist(); busy(true, "Building demo…");
+    try { const res = await call("/previews", DEMO); showResult(res, "Demo site"); remember(res, "Demo site"); }
+    catch(e){ show("err", e.message); }
+    finally { busy(false); }
+  });
+
+  // ---------- result view
+  function base(res){ try { return new URL(res.preview_url).pathname; } catch(e){ return res.preview_url; } }
+  function showResult(res, title){
+    current = {pid:res.project_id, base:base(res), pages:res.pages || ["index"], title, expires:res.expires_at};
+    page = current.pages[0];
+    $("empty").hidden = true; $("view").hidden = false;
+    $("rtitle").textContent = title || "Preview";
+    const pg = $("pages"); pg.innerHTML = "";
+    if (current.pages.length > 1) current.pages.forEach(p => {
+      const b = document.createElement("button"); b.textContent = p === "index" ? "Home" : p; b.dataset.p = p;
+      b.setAttribute("aria-pressed", String(p === page));
+      b.onclick = () => { page = p; [...pg.children].forEach(x => x.setAttribute("aria-pressed", String(x.dataset.p === p))); load(); };
+      pg.appendChild(b);
+    });
+    const w = res.warnings || [];
+    $("wbox").hidden = !w.length;
+    $("wsum").textContent = w.length + (w.length === 1 ? " note" : " notes") + " about this conversion";
+    $("wlist").innerHTML = "";
+    w.forEach(x => { const d = document.createElement("div"); d.className = "warn"; d.textContent = x.message || x.code; $("wlist").appendChild(d); });
+    $("meta").textContent = res.expires_at ? "Preview link expires " + new Date(res.expires_at * 1000).toLocaleString() + "." : "";
+    load();
+  }
+  function file(){ return page === "index" ? "" : page + ".html"; }
+  function load(){
+    if (!current) return;
+    const src = current.base + file();
+    $("frame").src = src; $("open").href = src; fit();
+  }
+  function fit(){
+    const st = $("stage"), f = $("frame");
+    const s = Math.min(1, st.clientWidth / device.w);
+    f.style.width = device.w + "px"; f.style.height = device.h + "px";
+    f.style.transform = "translateX(-50%) scale(" + s + ")"; f.style.transformOrigin = "50% 0";
+    st.style.height = Math.round(device.h * s) + "px";
+  }
+  window.addEventListener("resize", fit);
+  document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click", () => {
+    document.querySelectorAll(".seg button").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+    device = {w:+b.dataset.w, h:+b.dataset.h}; fit();
+  }));
+  $("zip").addEventListener("click", async () => {
+    if (!current) return;
+    try {
+      const r = await fetch("/previews/" + current.pid + "/export.zip", {headers:{"x-api-key":$("appkey").value.trim()}});
+      if (!r.ok) { let b=null; try{ b = await r.json(); }catch(e){} throw new Error(errorText(r.status, b)); }
+      const url = URL.createObjectURL(await r.blob());
+      const a = document.createElement("a"); a.href = url; a.download = "elementor-export.zip"; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch(e){ show("err", "ZIP download failed: " + e.message); }
+  });
+
+  // ---------- recent list (this browser only)
+  function list(){ try { return JSON.parse(store.get("f2e_recent") || "[]"); } catch(e){ return []; } }
+  function remember(res, title){
+    const l = list().filter(x => x.pid !== res.project_id);
+    l.unshift({pid:res.project_id, url:res.preview_url, pages:res.pages, title, expires:res.expires_at, warnings:res.warnings||[]});
+    store.set("f2e_recent", JSON.stringify(l.slice(0, 15))); renderRecent();
+  }
+  function renderRecent(){
+    const now = Date.now()/1000, ul = $("recent"); ul.innerHTML = "";
+    const l = list().filter(x => !x.expires || x.expires > now);
+    $("recent-empty").hidden = !!l.length;
+    l.forEach(x => {
+      const li = document.createElement("li");
+      const t = document.createElement("span"); t.className = "t"; t.textContent = x.title || x.pid;
+      const b = document.createElement("button"); b.className = "link"; b.textContent = "Show";
+      b.onclick = () => showResult({project_id:x.pid, preview_url:x.url, pages:x.pages, expires_at:x.expires, warnings:x.warnings}, x.title);
+      li.append(t, b); ul.appendChild(li);
+    });
+  }
+  renderRecent();
+})();
+</script>
+</body>
+</html>

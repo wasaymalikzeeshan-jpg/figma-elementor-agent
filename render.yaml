@@ -1,0 +1,16 @@
+# Render Blueprint (optional). The manual steps in documentation/DEPLOY.md do the same thing.
+services:
+  - type: web
+    name: figma-elementor-agent
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.api.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips "*"
+    healthCheckPath: /health
+    envVars:
+      - key: F2E_API_KEY
+        generateValue: true
+      - key: F2E_PREVIEW_DIR
+        value: /tmp/previews
+      - key: F2E_PREVIEW_TTL
+        value: "86400"
