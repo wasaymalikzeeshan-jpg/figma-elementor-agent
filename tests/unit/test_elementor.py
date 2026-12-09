@@ -34,7 +34,7 @@ def test_text_preserved_exactly():
     _, doc = gen(); kids = doc[0]["elements"]
     assert kids[0]["widgetType"] == "heading" and kids[0]["settings"]["title"] == "Exact Headline"
     assert kids[0]["settings"]["typography_font_family"] == "Inter"
-    assert kids[1]["widgetType"] == "text-editor" and kids[1]["settings"]["editor"] == "<p>Body copy.</p>"
+    assert kids[1]["widgetType"] == "text-editor" and kids[1]["settings"]["editor"] == '<p style="margin:0">Body copy.</p>'  # inline: themes add margins Figma has not
 def test_native_widgets_no_html_widget():
     _, doc = gen()
     def types(e): return [e.get("widgetType")] + [t for c in e.get("elements", []) for t in types(c)]

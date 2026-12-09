@@ -428,6 +428,8 @@ class FigmaImporter:
     def _row_kind(self, row: list[dict], rb: dict) -> str | None:
         """Recognise a few common desktop patterns so phones get a sensible layout (all flagged as inferred)."""
         texts = [k for k in row if k.get("type") == "TEXT"]
+        if self.clip and texts and (rb["x"] < self.clip["x"] - 1 or rb["x"] + rb["width"] > self.clip["x"] + self.clip["width"] + 1):
+            return "ticker"   # runs past the page edges on purpose (clipped by the frame): a marquee / ticker strip
         if self.clip and rb["y"] - self.clip["y"] < 200 and texts and any(self._imagelike(k) for k in row) and len(row) >= 3:
             return "header"
         if len(row) >= 2 and all(self._imagelike(k) or (k.get("_stack") and all(self._imagelike(c) for c in k.get("children") or [])) for k in row):
@@ -486,6 +488,9 @@ class FigmaImporter:
         elif kind == "images":  # badges / logos: stay in one (wrapping) row on phones, smaller
             mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 16, 0, 16], gap=12, wrap=True,
                                                                                main_align="center", cross_align="center")}]
+        elif kind == "ticker":  # scrolling-ticker look: stays one clipped line on phones (like a marquee)
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 0, 0, 0], gap=24, wrap=False,
+                                                                               main_align="center", cross_align="center")}]
         elif kind == "stats" and mobile:  # numbers + captions stacked on phones: centred
             mobile[0]["layout"].update(cross_align="center")
         if not self._add({"id": rid, "figma_id": row[0]["id"] + ":row", "parent_id": parent, "type": "container",
@@ -495,7 +500,7 @@ class FigmaImporter:
         for k in row: self._child(k, rid)
         added = self.nodes[start:]
         self._place(rid, rb, "row")
-        self._backdrops(row, rid, parent, added)
+        if kind != "ticker": self._backdrops(row, rid, parent, added)   # a ticker's stars are not artwork columns
         if kind == "images":
             total = sum(_box(k)["width"] for k in row) + 12 * (len(row) - 1)
             scale = min(1.0, 358 / total) if total else 1.0
@@ -503,6 +508,15 @@ class FigmaImporter:
                 if d.get("parent_id") == rid and d["type"] in ("image", "container"):
                     w, h = d["box"]["width"] * scale, d["box"]["height"] * scale
                     d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(d["box"], width=round(w, 1), height=round(h, 1))}]
+        if kind == "ticker":
+            for d in added:
+                if d["type"] == "text": d["text"]["one_line"] = True
+            # phones: each ticker line shows just its first phrase, sized to fit (the rest would be off-screen)
+            top = [d for d in added if d.get("parent_id") == rid]
+            first = next((i for i, d in enumerate(top) if d["type"] == "text"), None)
+            if first is not None:
+                for i, d in enumerate(top):
+                    if i != first: d["hide_on"] = sorted(set(d.get("hide_on") or []) | {"mobile"})
         if kind == "header":
             for d in added:
                 if d.get("parent_id") == rid and d["type"] == "text": d["hide_on"] = ["mobile"]

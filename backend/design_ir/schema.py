@@ -71,6 +71,7 @@ class Text(BaseModel):
     letter_spacing: Optional[float] = None
     color: Optional[str] = None
     align: Literal["left", "center", "right", "justify"] = "left"
+    one_line: bool = False    # ticker/marquee row: never wraps, its row is clipped at the screen edge instead
     auto_width: bool = False  # Figma "auto width": one line that grows; don't force a width on it
     align_mobile: Optional[Literal["left", "center", "right", "justify"]] = None
     runs: list[TextRun] = []          # words with their own colour/weight/size

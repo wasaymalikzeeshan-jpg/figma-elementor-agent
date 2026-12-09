@@ -1,5 +1,5 @@
 """Figma import tests. A fake client returns JSON shaped like the real Figma REST API."""
-import io, json, re, urllib.error
+import hashlib, io, json, os, re, urllib.error, zipfile
 import pytest
 from fastapi.testclient import TestClient
 from backend.figma.client import FigmaClient, FigmaError, parse_figma_url
@@ -438,10 +438,11 @@ def _flat(els):
     for e in els:
         yield e; yield from _flat(e.get("elements", []))
 
-def _settings(r, fid):
+def _settings(r, fid, ir_id=None):
     from backend.elementor.generator import _eid
-    m = by_fid(r); pages = ElementorGenerator(PROFILE).generate_pages(r.ir)
-    want = _eid(m[fid].id)
+    m = by_fid(r); urls = {a.id: "https://x.test/" + a.id + ".png" for a in r.ir.assets}
+    pages = ElementorGenerator(PROFILE, urls).generate_pages(r.ir)
+    want = _eid(ir_id or m[fid].id)
     return next(e["settings"] for p in pages for e in _flat(p.elements) if e["id"] == want)
 
 def test_desktop_text_scales_with_narrower_laptop_screens(tmp_path):
@@ -524,6 +525,7 @@ def _phone_art_file():
             "absoluteBoundingBox": BB(0, 0, 1920, 1800), "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}], "children": [vs, caps]}}
 
 def test_phones_keep_artwork_behind_stacked_text_faded(tmp_path):
+    from backend.elementor.generator import _eid
     r = run("1:2", client=FakeClient(_phone_art_file())); m = by_fid(r)
     sec = next(n for n in r.ir.nodes if n.mobile_backdrop and not n.mobile_backdrop.asset_ref)   # photo section
     assert sec.mobile_backdrop.fade == "#000000" and sec.mobile_backdrop.opacity == 0.6
@@ -536,3 +538,72 @@ def test_phones_keep_artwork_behind_stacked_text_faded(tmp_path):
     desktop, phone = html_.split("@media (max-width:767px)", 1)
     assert "linear-gradient(#00000099,#00000099)" in phone and "#00000099" not in desktop   # desktop exactly as Figma
     assert "linear-gradient(#80000099,#80000099),url(" in phone and "100% 100%,contain" in phone
+    st = _settings(r, None, row.id)                                           # imported by Elementor: in the main image field
+    assert st["background_image"]["url"].endswith(".png") and st["background_bg_width"]["size"] == 0 and "background_image_mobile" not in st
+    assert st["background_size_mobile"] == "contain"
+    assert "url(" not in re.search(r"\.e-%s\{[^}]*\}" % _eid(row.id), desktop).group(0)     # invisible on desktop
+
+def test_trailing_spaces_dropped_but_indent_kept():
+    from backend.elementor.generator import _spaces
+    assert _spaces("Efficiency     \n       Ratio)") == "Efficiency\n " + " " * 6 + "Ratio)"
+    from backend.elementor.generator import _html_text
+    assert _html_text("end   ") == "end" and _spaces("Stop ") == "Stop "   # a space before the next coloured word stays
+
+def test_phone_line_spacing_is_capped_for_wrapping_headings():
+    from backend.elementor.generator import _small_lh
+    from backend.design_ir.schema import Text
+    t = Text(content="The Old Way", font_family="Inter", font_size=50, line_height=90)
+    assert _small_lh(t, 30) == 37.5                     # 1.25x on phones, not Figma's 1.8x
+    assert _small_lh(Text(content="x", font_family="Inter", font_size=16, line_height=24), 16) == 24.0   # normal spacing kept
+
+def _ticker_file():
+    star = {"id": "star", "type": "RECTANGLE", "name": "star", "absoluteBoundingBox": BB(1340, 115, 49, 60), "fills": [{"type": "IMAGE", "imageRef": "ref_photo"}]}
+    rows = [text("t1", "FACEBOOK ADS", 500, 100, 800, 90, size=110), star, text("t2", "GOOGLE ADS", 1450, 100, 650, 90, size=110)]
+    return {"name": "T", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+            "absoluteBoundingBox": BB(0, 0, 1920, 400), "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}], "children": rows}}
+
+def test_ticker_row_running_past_the_page_edge_stays_one_line_on_phones(tmp_path):
+    r = run("1:2", client=FakeClient(_ticker_file())); m = by_fid(r)
+    row = next(n for n in r.ir.nodes if n.id == m["t1"].parent_id)
+    mob = row.responsive[0].layout
+    assert mob.direction == "row" and not mob.wrap and m["t1"].text.one_line and m["t2"].text.one_line
+    s = _settings(r, "t1")
+    assert s["_element_width_mobile"] == "auto" and "_element_custom_width_mobile" not in s and "_flex_size_mobile" not in s
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    phone = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode().split("@media (max-width:767px)", 1)[1]
+    assert "white-space:nowrap" in phone
+    assert "\u00a0" in s["title"] and " " not in s["title"]                      # cannot break inside Elementor's width cap
+    assert m["t2"].hide_on == ["mobile"] and m["star"].hide_on == ["mobile"] and not m["t1"].hide_on   # phones: first phrase only
+    assert row.mobile_backdrop is None                                          # stars between phrases are not an artwork column
+    fs = s["typography_font_size_mobile"]                                       # sized to fit the screen, scales with it
+    assert fs["unit"] == "custom" and fs["size"] == f"clamp(12px, {round(80 / (800 / 110), 3):g}vw, 44px)"
+
+def test_export_links_images_to_the_app_so_elementor_imports_them(tmp_path, monkeypatch):
+    r = run("1:2", client=FakeClient(freeform_file()))
+    st = PreviewStore(tmp_path); info = st.create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    z = zipfile.ZipFile(io.BytesIO(st.export_zip(info.project_id, media_base="https://app.example.com/media/")))
+    t = z.read("templates/index.json").decode()
+    urls = set(re.findall(r'"url": "([^"]+)"', t))
+    assert urls and all(re.fullmatch(r"https://app\.example\.com/media/[0-9a-f]{24}\.(png|jpg)", u) for u in urls)
+    assert "example.invalid" not in t and "copies them into your Media Library" in z.read("IMPORT.md").decode()
+    name = next(iter(urls)).rsplit("/", 1)[1]
+    data, ctype = st.get_media(name)
+    assert ctype.startswith("image/") and hashlib.sha256(data).hexdigest()[:24] == name.split(".")[0]
+    old = zipfile.ZipFile(io.BytesIO(st.export_zip(info.project_id))).read("templates/index.json").decode()
+    assert "example.invalid" in old                                          # without a public address: placeholders as before
+    monkeypatch.setenv("F2E_API_KEY", "secret"); monkeypatch.setenv("F2E_PUBLIC_URL", "https://f2e.example.com")
+    from backend.api.main import app
+    app.state.store = st; cl = TestClient(app)
+    img = cl.get(f"/media/{name}"); assert img.status_code == 200 and img.content == data   # public: WordPress fetches it
+    assert "sandbox" in img.headers["content-security-policy"]
+    for bad in ("../meta.json", "abc.png", name.replace(".png", ".html")): assert cl.get(f"/media/{bad}").status_code == 404
+    zz = cl.get(f"/previews/{info.project_id}/export.zip", headers={"x-api-key": "secret"})
+    assert "https://f2e.example.com/media/" in zipfile.ZipFile(io.BytesIO(zz.content)).read("templates/index.json").decode()
+
+def test_old_public_image_copies_are_cleaned_after_30_days(tmp_path):
+    now = [1_000_000.0]; st = PreviewStore(tmp_path, clock=lambda: now[0])
+    r = run("1:2", client=FakeClient(freeform_file())); st.create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    files = list((tmp_path / "_media").glob("*")); assert files
+    for f in files: os.utime(f, (now[0], now[0]))
+    now[0] += 29 * 86400; st.cleanup_expired(); assert all(f.exists() for f in files)
+    now[0] += 2 * 86400; st.cleanup_expired(); assert not any(f.exists() for f in files)

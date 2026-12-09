@@ -36,11 +36,25 @@ def _eid(ir_id: str) -> str:
 def _dim(v: float, unit="px"): return {"unit": unit, "size": round(v, 2), "sizes": []}
 def _box4(t, r, b, l): return {"unit": "px", "top": str(t), "right": str(r), "bottom": str(b), "left": str(l), "isLinked": False}
 def _spaces(s: str) -> str:
-    """Figma keeps repeated spaces (e.g. 'About Us      Services'); HTML would collapse them into one."""
+    """Figma keeps repeated spaces (e.g. 'About Us      Services'); HTML would collapse them into one.
+    Spaces at the end of a line are dropped (invisible in Figma, but they would push words onto a new line)."""
+    s = re.sub(r" +(?=\n)", "", s)
     return re.sub(r" {2,}", lambda m: " " + "\u00a0" * (len(m.group(0)) - 1), s)
 
 
-def _html_text(s: str) -> str: return _spaces(html.escape(s, quote=False)).replace("\n", "<br>")
+def _small_lh(tx, size: float) -> float:
+    """Line spacing on tablet/phone. Figma's line height is kept in proportion, but capped: a one-line heading
+    with very tall line spacing (e.g. 90px on 50px text) would leave big gaps once it wraps on a phone."""
+    ratio = tx.line_height / tx.font_size
+    return round(min(ratio, 1.25 if size >= 24 else 1.6) * size, 1)
+
+
+def _nbsp_text(h: str) -> str:
+    """Spaces in the text (not inside tags) become non-breaking spaces."""
+    return re.sub(r"(>|^)([^<]*)", lambda m: m.group(1) + m.group(2).replace(" ", "\u00a0"), h)
+
+
+def _html_text(s: str) -> str: return _spaces(html.escape(s.rstrip(" "), quote=False)).replace("\n", "<br>")
 
 
 def _span_html(tx, a: int, b: int) -> str:
@@ -58,6 +72,10 @@ def _span_html(tx, a: int, b: int) -> str:
     return "".join(out)
 
 
+_P_STYLE = "margin:0"
+_UL_STYLE = "margin:0;padding-left:1.5em"
+
+
 def _rich_html(tx, block: bool) -> str:
     """block=True: text-editor HTML with <p> and bullet lists; False: inline HTML for a heading."""
     lines, pos = [], 0
@@ -68,8 +86,9 @@ def _rich_html(tx, block: bool) -> str:
         return "<br>".join(("• " if bullets[k] else "") + _span_html(tx, a, b) for k, (a, b) in enumerate(lines))
     out, para, items = [], [], []
     def flush():
-        if para: out.append("<p>" + "<br>".join(para) + "</p>"); para.clear()
-        if items: out.append("<ul>" + "".join(f"<li>{x}</li>" for x in items) + "</ul>"); items.clear()
+        # spacing inline: browsers/themes add paragraph margins that Figma does not have (positions come from placement)
+        if para: out.append(f'<p style="{_P_STYLE}">' + "<br>".join(para) + "</p>"); para.clear()
+        if items: out.append(f'<ul style="{_UL_STYLE}">' + "".join(f'<li style="{_P_STYLE}">{x}</li>' for x in items) + "</ul>"); items.clear()
     for k, (a, b) in enumerate(lines):
         h = _span_html(tx, a, b)
         if bullets[k]:
@@ -128,7 +147,7 @@ class ElementorGenerator:
         return [self._node(ir, n) for n in ir.nodes if n.parent_id is None]
 
     def _node(self, ir: DesignIR, n: Node) -> dict:
-        eid = _eid(n.id); self.id_map[eid] = n.id; self._current = n
+        eid = _eid(n.id); self.id_map[eid] = n.id; self._current = n; self._ir = ir
         t = n.type
         if t == NodeType.TEXT: return self._text(n, eid)
         if t == NodeType.BUTTON: return self._button(n, eid)
@@ -147,10 +166,21 @@ class ElementorGenerator:
             mob = max(24, round(tx.font_size * (0.6 if tx.font_size < 60 else 0.4)))
             for bp, f in (("tablet", max(28, round(tx.font_size * 0.75))), ("mobile", mob)):
                 s[f"typography_font_size_{bp}"] = _dim(f)
-                if tx.line_height: s[f"typography_line_height_{bp}"] = _dim(round(tx.line_height * f / tx.font_size, 1))
+                if tx.line_height: s[f"typography_line_height_{bp}"] = _dim(_small_lh(tx, f))
         if tx.letter_spacing is not None: s["typography_letter_spacing"] = _dim(tx.letter_spacing)
         self._fluid(tx, s)
         return s
+
+    def _fit_one_line(self, n: Node, s: dict):
+        """Tablet/phone: size a one-line phrase to fit the screen width (scales with it), because Elementor and most
+        themes break long words rather than let text run off-screen. Never larger than the normal tablet/phone size."""
+        tx = n.text; ems = n.box.width / max(tx.font_size, 1)          # phrase width in multiples of its font size
+        if ems <= 0 or self.p.version < (3, 18, 0): return
+        vw = round(80 / ems, 3)                                         # ~80% of the screen width (outlined letters run wide)
+        for bp in ("tablet", "mobile"):
+            cap = (s.get(f"typography_font_size_{bp}") or {}).get("size") or tx.font_size
+            s[f"typography_font_size_{bp}"] = {"unit": "custom", "size": f"clamp(12px, {vw:g}vw, {cap:g}px)", "sizes": []}
+            if tx.line_height: s[f"typography_line_height_{bp}"] = _dim(1.2, "em")
 
     def _fluid(self, tx, s: dict):
         """Desktop layouts are % of the Figma frame width, so on a laptop narrower than the frame everything gets
@@ -163,7 +193,7 @@ class ElementorGenerator:
         if tx.line_height: s["typography_line_height"] = _dim(round(tx.line_height / S, 3), "em")
         for bp in ("tablet", "mobile"):
             s.setdefault(f"typography_font_size_{bp}", _dim(S))
-            if tx.line_height: s.setdefault(f"typography_line_height_{bp}", _dim(tx.line_height))
+            if tx.line_height: s.setdefault(f"typography_line_height_{bp}", _dim(_small_lh(tx, S)))
 
     def _text(self, n: Node, eid: str) -> dict:
         tx = n.text; assert tx
@@ -172,6 +202,10 @@ class ElementorGenerator:
             s["_padding"] = {"unit": "px", "top": str(tx.box_pad[0]), "right": "0", "bottom": str(tx.box_pad[1]), "left": "0", "isLinked": False}
             s["_padding_mobile"] = {"unit": "px", "top": "0", "right": "0", "bottom": "0", "left": "0", "isLinked": False}
         if tx.auto_width: s["_flex_size"] = "none"; s["_flex_size_mobile"] = "shrink"   # one line on desktop; may wrap on phones
+        if tx.one_line:   # ticker / marquee text: one line on every screen, the row is clipped at the screen edge
+            s["_flex_size"] = "none"; s.pop("_flex_size_mobile", None)
+            s["_element_width_tablet"] = s["_element_width_mobile"] = "auto"
+            self._fit_one_line(n, s)
         if n.box.width > 0 and not tx.auto_width:  # keep the Figma text width (shrinks on small screens)
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(n.box.width)
         if tx.font_size >= 24 and not any(tx.list_lines):
@@ -179,7 +213,9 @@ class ElementorGenerator:
             if tx.stroke_color:  # outlined text (Elementor heading "Text Stroke")
                 s.update(title_color="#00000000", text_stroke_text_stroke_type="yes",
                          text_stroke_text_stroke=_dim(tx.stroke_width or 1), text_stroke_stroke_color=tx.stroke_color)
-            return self._widget(eid, "heading", {"title": _rich_html(tx, False), "header_size": "h2", **s})
+            title = _rich_html(tx, False)
+            if tx.one_line: title = _nbsp_text(title)   # Elementor caps widget width; this way it cannot break, it runs off-screen
+            return self._widget(eid, "heading", {"title": title, "header_size": "h2", **s})
         if tx.color: s["text_color"] = tx.color
         return self._widget(eid, "text-editor", {"editor": _rich_html(tx, True), **s})
 
@@ -199,15 +235,6 @@ class ElementorGenerator:
             if n.text.color: s["button_text_color"] = n.text.color
         fill = next((f for f in n.style.fills if f.kind == "solid" and f.color), None)
         if fill: s["background_color"] = fill.color
-        if (mb := n.mobile_backdrop):   # phones: picture kept behind the stacked text, faded into the section colour
-            s["background_background"] = "classic"
-            if mb.asset_ref and (url := self.asset_urls.get(mb.asset_ref, "")):
-                s.update(background_image_mobile={"url": url, "id": ""}, background_size_mobile="contain",
-                         background_position_mobile="center center", background_repeat_mobile="no-repeat")
-            if "background_overlay_color" not in s:
-                s.update(background_overlay_background="classic", background_overlay_color=mb.fade,
-                         background_overlay_opacity={"unit": "px", "size": 0, "sizes": []})
-                s["background_overlay_opacity_mobile"] = {"unit": "px", "size": mb.opacity, "sizes": []}
         if any(n.style.radius): s["border_radius"] = _box4(*n.style.radius)
         link = self._link(n)
         if link: s["link"] = link
@@ -226,19 +253,28 @@ class ElementorGenerator:
         """Exact Figma offset/width (as % of the parent width); on phones small px margins and full width."""
         p = n.place
         if p is None: return
+        par = self._by_id(self._ir).get(n.parent_id) if getattr(self, "_ir", None) else None
+        if not container and par is not None and par.layout.direction == "row":
+            # side by side: keep the exact Figma width (Elementor would let an over-full row squeeze it);
+            # phones may still shrink/wrap them, except ticker text which stays one line
+            s.setdefault("_flex_size", "none")
+            one_line_row = any(o.breakpoint == "mobile" and o.layout and o.layout.direction == "row" and not o.layout.wrap
+                               for o in par.responsive)   # e.g. a ticker: nothing in it may shrink on phones
+            if not one_line_row: s.setdefault("_flex_size_mobile", "shrink")
         mk = "margin" if container else "_margin"
         s[mk] = {"unit": "%", "top": str(p.mt), "right": "0", "bottom": "0", "left": str(p.ml), "isLinked": False}
         s[mk + "_mobile"] = {"unit": "px", "top": str(p.mobile_mt), "right": "0", "bottom": "0", "left": "0", "isLinked": False}
         auto = n.text is not None and n.text.auto_width and n.type != NodeType.BUTTON
         if auto and p.w > 0:   # one-line text: its Figma width + 3% so it never wraps on desktop
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(round(p.w * 1.03, 3), "%")
-            s["_element_custom_width_mobile"] = _dim(100, "%")
+            if not n.text.one_line: s["_element_custom_width_mobile"] = _dim(100, "%")
         if container:
             s["width"] = _dim(p.w, "%"); s.setdefault("width_mobile", _dim(100, "%"))
         elif not auto and p.w > 0:
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(p.w, "%")
             if n.type == NodeType.IMAGE: s["_element_custom_width_mobile"] = _dim(n.box.width)
             else: s["_element_custom_width_mobile"] = _dim(100, "%")
+        if n.text is not None and n.text.one_line: s.pop("_element_custom_width_mobile", None)   # sized by its one line
 
     def _widget(self, eid, wtype, settings) -> dict:
         n = getattr(self, "_current", None)
@@ -267,7 +303,7 @@ class ElementorGenerator:
             s["flex_direction" + sfx] = L.direction
             s["flex_justify_content" + sfx] = JUSTIFY[L.main_align]
             s["flex_align_items" + sfx] = ALIGN[L.cross_align]
-            if L.wrap: s["flex_wrap" + sfx] = "wrap"
+            s["flex_wrap" + sfx] = "wrap" if L.wrap else "nowrap"   # explicit: Elementor wraps rows on phones by default
         elif L.mode == "grid" and self.p.grid_containers:
             s["grid_columns_grid" + sfx] = {"unit": "fr", "size": L.grid_columns or 2, "sizes": []}
         return s
@@ -286,6 +322,7 @@ class ElementorGenerator:
             if o.layout: s.update(self._layout_settings(o.layout, "_" + o.breakpoint))
             if o.box: s["width_" + o.breakpoint] = _dim(o.box.width)
             if o.inferred: self._warn(n, "inferred_responsive", f"{o.breakpoint} layout was inferred, not taken from Figma")
+        if L.mode == "flex": s.setdefault("flex_wrap_mobile", s.get("flex_wrap", "nowrap"))
         if n.confidence < 0.7: self._warn(n, "low_confidence", f"confidence={n.confidence}")
         fill = next((f for f in n.style.fills if f.kind == "solid" and f.color), None)
         if fill: s["background_background"] = "classic"; s["background_color"] = fill.color
@@ -308,8 +345,15 @@ class ElementorGenerator:
         if (mb := n.mobile_backdrop):   # phones: picture kept behind the stacked text, faded into the section colour
             s["background_background"] = "classic"
             if mb.asset_ref and (url := self.asset_urls.get(mb.asset_ref, "")):
-                s.update(background_image_mobile={"url": url, "id": ""}, background_size_mobile="contain",
-                         background_position_mobile="center center", background_repeat_mobile="no-repeat")
+                if "background_image" not in s:
+                    # Elementor's importer only copies the main (desktop) image into the Media Library, so the
+                    # artwork goes there, drawn at zero size on desktop/tablet and shown (contain) on phones
+                    s.update(background_image={"url": url, "id": ""}, background_size="initial",
+                             background_bg_width={"unit": "px", "size": 0, "sizes": []}, background_position="center center",
+                             background_repeat="no-repeat", background_size_mobile="contain")
+                else:
+                    s.update(background_image_mobile={"url": url, "id": ""}, background_size_mobile="contain",
+                             background_position_mobile="center center", background_repeat_mobile="no-repeat")
             if "background_overlay_color" not in s:
                 s.update(background_overlay_background="classic", background_overlay_color=mb.fade,
                          background_overlay_opacity={"unit": "px", "size": 0, "sizes": []})
@@ -322,5 +366,8 @@ class ElementorGenerator:
             s["width"] = _dim(n.box.width)  # e.g. a card or a button-like box: don't stretch it to full width
         for bp in n.hide_on: s[f"hide_{bp}"] = f"hidden-{bp}"
         if n.place is not None: s.pop("width", None); self._place(s, n, True)
+        img = next((f for f in n.style.fills if f.kind == "image" and f.asset_ref), None)
+        if img and img.asset_ref.startswith("gfx-") and n.box.width <= 360 and s.get("background_image"):
+            s["width_mobile"] = _dim(n.box.width)   # drawn card shape: keep its Figma size on phones so the text stays inside it
         kids = [self._node(ir, c) for c in ir.children(n.id)]
         return {"id": eid, "elType": "container", "isInner": n.parent_id is not None, "settings": s, "elements": kids}

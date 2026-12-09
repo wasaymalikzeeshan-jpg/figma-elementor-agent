@@ -87,7 +87,7 @@ def rollback(pid: str, body: RollbackRequest, request: Request):
 
 @app.get("/previews/{pid}/export.zip", dependencies=[Depends(require_key)])
 def export(pid: str, request: Request):
-    try: data = request.app.state.store.export_zip(pid)
+    try: data = request.app.state.store.export_zip(pid, media_base=public_base(request) + "media/")
     except PreviewNotFound: raise HTTPException(404, "not found")
     return Response(data, media_type="application/zip", headers={"Content-Disposition": 'attachment; filename="elementor-export.zip"'})
 
@@ -106,6 +106,20 @@ def cleanup(request: Request): return {"removed": request.app.state.store.cleanu
 HTML_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
                 "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex", "Cache-Control": "no-store"}
 ASSET_HEADERS = {**HTML_HEADERS, "Content-Security-Policy": "sandbox; default-src 'none'"}
+
+
+def public_base(request: Request) -> str:
+    """This app's public address (Render sets RENDER_EXTERNAL_URL); images in exports are linked from here."""
+    base = os.environ.get("F2E_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or str(request.base_url)
+    return base.rstrip("/") + "/"
+
+
+@app.get("/media/{name}", include_in_schema=False)
+def media(name: str, request: Request):
+    try: data, ctype = request.app.state.store.get_media(name)
+    except PreviewNotFound: raise HTTPException(404, "not found")
+    return Response(data, media_type=ctype, headers={**ASSET_HEADERS, "Cache-Control": "public, max-age=2592000",
+                                                     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"})
 
 
 @app.get("/preview/{pid}/{token}/{path:path}")

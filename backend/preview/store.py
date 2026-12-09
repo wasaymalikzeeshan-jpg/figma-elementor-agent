@@ -12,6 +12,9 @@ from backend.elementor.validator import validate_document
 from .renderer import PreviewRenderer
 
 PID = re.compile(r"^[0-9a-f]{16}$")
+MEDIA = re.compile(r"^[0-9a-f]{24}\.(png|jpg|svg)$")
+MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "svg": "image/svg+xml"}
+MEDIA_TTL = 30 * 86400
 FILE = re.compile(r"^(index\.html|_pages\.html|[a-z0-9-]+\.html|assets/[A-Za-z0-9_.\-]+)$")
 MAX_ASSET = 20 * 1024 * 1024
 
@@ -89,7 +92,7 @@ class PreviewStore:
     def _build(self, pid: str, version: int, ir: DesignIR, profile: ElementorProfile, title: str,
                assets: dict[str, bytes], references: list[bytes | None] | None = None) -> tuple[list[Page], list[dict]]:
         vdir = self._dir(pid) / f"v{version}"
-        warnings: list[dict] = []; files: dict[str, str] = {}
+        warnings: list[dict] = []; files: dict[str, str] = {}; media: dict[str, str] = {}
         (vdir / "assets").mkdir(parents=True)
         for a in ir.assets:
             data = assets.get(a.id)
@@ -99,6 +102,11 @@ class PreviewStore:
             if not _sniff(a.kind, data): raise BuildError(f"asset {a.id} content does not match declared type {a.kind}")
             name = f"{re.sub(r'[^A-Za-z0-9_-]', '_', a.id)[:40]}-{hashlib.sha1(a.id.encode()).hexdigest()[:6]}.{a.kind}"
             (vdir / "assets" / name).write_bytes(data); files[a.id] = name
+            mname = f"{hashlib.sha256(data).hexdigest()[:24]}.{a.kind}"   # public copy, named by its content
+            mp = self.root / "_media" / mname
+            if mp.exists(): os.utime(mp)
+            else: mp.parent.mkdir(exist_ok=True); mp.write_bytes(data)
+            media[name] = mname
         gen = ElementorGenerator(profile, {aid: ASSET_BASE + n for aid, n in files.items()})
         pages = gen.generate_pages(ir)
         errs = [e for p in pages for e in validate_document(p.elements, profile)]
@@ -118,7 +126,7 @@ class PreviewStore:
             f'<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex"><title>Preview</title><h1>{_html.escape(title)}</h1><ul>{links}</ul>')
         (vdir / "document.json").write_text(json.dumps({
             "title": title, "profile": list(profile.version), "warnings": warnings, "id_map": gen.id_map,
-            "assets": files, "pages": [{"ir_id": p.ir_id, "slug": p.slug, "title": p.title, "elements": p.elements} for p in pages],
+            "assets": files, "media": media, "pages": [{"ir_id": p.ir_id, "slug": p.slug, "title": p.title, "elements": p.elements} for p in pages],
             "qa": {"layout": layout_reference(ir, pages), "references": refs}}))
         return pages, warnings
 
@@ -166,18 +174,36 @@ class PreviewStore:
         doc = json.loads((vdir / "document.json").read_text())
         return doc.get("qa") or {"layout": {}, "references": {}}
 
-    def export_zip(self, pid: str) -> bytes:
+    def export_zip(self, pid: str, media_base: str | None = None) -> bytes:
+        """media_base (e.g. https://app.example.com/media/): image URLs in the templates point at this app's public
+        copies, so Elementor downloads them into the Media Library while importing. Without it: placeholders."""
         m = self._live_meta(pid); vdir = self._dir(pid) / f"v{m['current']}"
         doc = json.loads((vdir / "document.json").read_text())
-        pages = [Page(p["ir_id"], p["slug"], p["title"], p["elements"]) for p in doc["pages"]]
+        swap = {ASSET_BASE + n: media_base + mn for n, mn in doc.get("media", {}).items()} if media_base else {}
+        def fix(v):
+            if isinstance(v, dict): return {k: fix(x) for k, x in v.items()}
+            if isinstance(v, list): return [fix(x) for x in v]
+            return swap.get(v, v) if isinstance(v, str) else v
+        pages = [Page(p["ir_id"], p["slug"], p["title"], fix(p["elements"])) for p in doc["pages"]]
         assets = {n: (vdir / "assets" / n).read_bytes() for n in doc["assets"].values()}
-        return build_package(pages, assets, doc["warnings"], ElementorProfile.from_version(".".join(map(str, doc["profile"]))), doc["title"])
+        return build_package(pages, assets, doc["warnings"], ElementorProfile.from_version(".".join(map(str, doc["profile"]))), doc["title"],
+                             media_base=media_base if swap else None)
+
+    def get_media(self, name: str) -> tuple[bytes, str]:
+        """Public image copies (no key: they end up on the public website anyway)."""
+        if not MEDIA.match(name): raise PreviewNotFound()
+        p = self.root / "_media" / name
+        if not p.exists(): raise PreviewNotFound()
+        return p.read_bytes(), MEDIA_TYPES[name.rsplit(".", 1)[1]]
 
     def delete(self, pid: str):
         self._meta(pid); shutil.rmtree(self._dir(pid))
 
     def cleanup_expired(self) -> int:
         n = 0
+        media = self.root / "_media"
+        for f in media.glob("*") if media.exists() else []:   # public image copies are kept 30 days after last use
+            if f.stat().st_mtime < self.clock() - MEDIA_TTL: f.unlink(missing_ok=True)
         for d in self.root.iterdir():
             if not (d.is_dir() and PID.match(d.name)): continue
             try: expired = json.loads((d / "meta.json").read_text())["expires_at"] <= self.clock()

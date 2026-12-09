@@ -8,13 +8,21 @@ Preview and export are built from the same stored `document.json`; a test assert
 **Put it online:** see [documentation/DEPLOY.md](documentation/DEPLOY.md) (GitHub + Render, free).
 **Run on Windows:** double-click `start-windows.bat`, then open http://127.0.0.1:8000/ (app key: `local-dev-only-please-change`).
 
-## Verified (`python -m pytest tests`: 90 passed; plus a real-Chromium check of the dashboard and previews)
+## Verified (`python -m pytest tests`: 95 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
 - **Web dashboard** at `/`: app key, Figma link + token, Convert, Desktop/Tablet/Mobile preview, page switcher,
   conversion notes, Elementor ZIP download, recent previews, demo button that needs no Figma
 - **Check accuracy** (dashboard button, `backend/api/qa.js`): measures every text/image/button against its Figma
   position at the frame width (score = share within 10px and 12% size), then checks 13 screen widths (320–2560) for
   sideways scrolling, cut-off text, overlaps, stretched images, small tap targets, tiny text and laptop text wrapping
   more than in Figma; optional Figma-render overlay with an opacity slider
+- **Images import by themselves:** the Elementor ZIP links every image to this app (`/media/<hash>.png`, public,
+  kept 30 days); Elementor's importer copies them into the WordPress Media Library. Set `F2E_PUBLIC_URL` if the app
+  is not on Render (Render's `RENDER_EXTERNAL_URL` is used automatically)
+- **Elementor-faithful output:** paragraph spacing zeroed inline (themes add margins), explicit no-wrap rows
+  (Elementor wraps rows on phones by default), row items keep their Figma width, phone-only artwork stored where
+  Elementor's importer picks it up
+- **Phones:** tall Figma line spacing capped when headings wrap; ticker/marquee rows (running past the page edge)
+  show one phrase per line sized to the screen; artwork behind stacked text kept but faded
 - **Exact placement:** free-form layers keep their Figma offsets as % of the frame width (negative margins keep
   overlaps); text scales between 1025px and the frame width (CSS clamp, Elementor 3.18+ custom unit) so laptop
   screens keep Figma's line breaks; images keep their Figma frame size and crop instead of stretching

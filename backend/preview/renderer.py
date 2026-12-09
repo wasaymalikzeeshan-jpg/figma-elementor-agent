@@ -127,7 +127,7 @@ class PreviewRenderer:
         src = self._asset_src(str((img or s.get("background_image") or {}).get("url", ""))) if (img or isinstance(s.get("background_image"), dict)) else None
         ov = str(s.get("background_overlay_color", "")); op = _n(opd.get("size")) if isinstance(opd, dict) else None
         layer = f"linear-gradient({ov}{round(op * 255):02X},{ov}{round(op * 255):02X})" if _HEX.match(ov) and len(ov) == 7 and op is not None and 0 <= op <= 1 else ""
-        size = "contain" if img and s.get("background_size" + sfx) == "contain" else "cover"
+        size = "contain" if s.get("background_size" + sfx) == "contain" else "cover"
         if src: return [f'background-image:{layer + "," if layer else ""}url("{src}")', f"background-size:100% 100%,{size}" if layer else f"background-size:{size}",
                         "background-position:center", "background-repeat:no-repeat"]
         return [f"background-image:{layer}"] if layer else []
@@ -167,6 +167,7 @@ class PreviewRenderer:
     def _responsive_typo(self, cls: str, s: dict):
         for bp in ("tablet", "mobile"):
             d = ["flex:0 1 auto"] if s.get(f"_flex_size_{bp}") == "shrink" else []
+            if s.get(f"_element_width_{bp}") == "auto": d += ["width:auto", "max-width:none", "flex:0 0 auto", "white-space:nowrap"]
             if s.get(f"align_{bp}") in _ALIGN: d.append(f"text-align:{s[f'align_{bp}']}")
             if isinstance(s.get("image"), dict) and (v := _px(s.get(f"width_{bp}"))): d.append(f"width:{v}")
             if isinstance(s.get("image"), dict) and isinstance(s.get(f"height_{bp}"), dict) and s[f"height_{bp}"].get("size") == "":
@@ -175,8 +176,8 @@ class PreviewRenderer:
             if (v := _sides(s.get(f"_margin_{bp}"))): d.append(f"margin:{v}")
             if (v := _sides(s.get(f"_padding_{bp}"))): d.append(f"padding:{v}")
             if s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none!important")
-            if (v := _px(s.get(f"typography_font_size_{bp}"))): d.append(f"font-size:{v}")
-            if (v := _px(s.get(f"typography_line_height_{bp}"))): d.append(f"line-height:{v}")
+            if (v := _fs(s.get(f"typography_font_size_{bp}"))): d.append(f"font-size:{v}")
+            if (v := _lh(s.get(f"typography_line_height_{bp}"))): d.append(f"line-height:{v}")
             self._rule(bp, cls, d)
 
     def _el(self, e: dict) -> str:
@@ -201,7 +202,8 @@ class PreviewRenderer:
                 if s.get("flex_wrap") == "wrap": d.append("flex-wrap:wrap")
                 if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
                 bg = s.get("background_image") if isinstance(s.get("background_image"), dict) else {}
-                if bg and (src := self._asset_src(str(bg.get("url", "")))):
+                hidden = s.get("background_size") == "initial" and isinstance(s.get("background_bg_width"), dict) and _n(s["background_bg_width"].get("size")) == 0
+                if bg and not hidden and (src := self._asset_src(str(bg.get("url", "")))):
                     ov = str(s.get("background_overlay_color", ""))
                     op0 = _n((s.get("background_overlay_opacity") or {}).get("size")) if isinstance(s.get("background_overlay_opacity"), dict) else None
                     layer = f"linear-gradient({ov},{ov})," if _HEX.match(ov) and op0 != 0 else ""
@@ -268,7 +270,8 @@ class PreviewRenderer:
                 return f'<div class="{cls} e-missing-image" role="img" aria-label="missing image"></div>'
             h = _px(s.get("height"))
             fit = "object-fit:cover" if s.get("object-fit") == "cover" else ""
-            self._rule("", cls, [x for x in [f"width:{w}", "max-width:100%", f"height:{h}" if h else "height:auto", fit, "display:block"] if x]
+            self._rule("", cls, [x for x in [f"width:{w}", "max-width:100%", f"height:{h}" if h else "height:auto", fit, "display:block",
+                                             "flex:0 0 auto" if s.get("_flex_size") == "none" else ""] if x]
                        + ([f"margin:{mg}"] if mg else []))
             return f'<img class="{cls}" src="{html.escape(src, quote=True)}" alt="">'
         self.issues.append(f"{e.get('id')}: widget {wt!r} not renderable in preview")
