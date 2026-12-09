@@ -119,6 +119,19 @@ class PreviewRenderer:
     def _clean_html(self, s) -> str:
         p = _Sanitizer(self.internal); p.feed(s if isinstance(s, str) else ""); return p.result()
 
+    def _backdrop(self, s: dict, sfx: str) -> list[str]:
+        """Breakpoint background: its own picture (contain) and/or the faded overlay."""
+        img = s.get("background_image" + sfx) if isinstance(s.get("background_image" + sfx), dict) else None
+        opd = s.get("background_overlay_opacity" + sfx)
+        if not img and not isinstance(opd, dict): return []
+        src = self._asset_src(str((img or s.get("background_image") or {}).get("url", ""))) if (img or isinstance(s.get("background_image"), dict)) else None
+        ov = str(s.get("background_overlay_color", "")); op = _n(opd.get("size")) if isinstance(opd, dict) else None
+        layer = f"linear-gradient({ov}{round(op * 255):02X},{ov}{round(op * 255):02X})" if _HEX.match(ov) and len(ov) == 7 and op is not None and 0 <= op <= 1 else ""
+        size = "contain" if img and s.get("background_size" + sfx) == "contain" else "cover"
+        if src: return [f'background-image:{layer + "," if layer else ""}url("{src}")', f"background-size:100% 100%,{size}" if layer else f"background-size:{size}",
+                        "background-position:center", "background-repeat:no-repeat"]
+        return [f"background-image:{layer}"] if layer else []
+
     def _asset_src(self, url: str) -> str:
         if url.startswith(self.asset_base):
             name = url[len(self.asset_base):]
@@ -190,7 +203,8 @@ class PreviewRenderer:
                 bg = s.get("background_image") if isinstance(s.get("background_image"), dict) else {}
                 if bg and (src := self._asset_src(str(bg.get("url", "")))):
                     ov = str(s.get("background_overlay_color", ""))
-                    layer = f"linear-gradient({ov},{ov})," if _HEX.match(ov) else ""
+                    op0 = _n((s.get("background_overlay_opacity") or {}).get("size")) if isinstance(s.get("background_overlay_opacity"), dict) else None
+                    layer = f"linear-gradient({ov},{ov})," if _HEX.match(ov) and op0 != 0 else ""
                     size = "contain" if s.get("background_size") == "contain" else "cover"
                     d += [f'background-image:{layer}url("{src}")', f"background-size:{size}", "background-position:center", "background-repeat:no-repeat"]
                 if (v := _px(s.get("min_height"))): d.append(f"min-height:{v}")
@@ -203,6 +217,7 @@ class PreviewRenderer:
             if s.get("flex_direction" + sfx) in ("row", "column"): d.append(f"flex-direction:{s['flex_direction' + sfx]}")
             if bp and s.get("flex_wrap" + sfx) == "wrap": d.append("flex-wrap:wrap")
             if bp and (v := _len(s.get("width" + sfx))): d.append(f"width:{v}")
+            if bp: d += self._backdrop(s, sfx)
             if (v := _sides(s.get("margin" + sfx))): d.append(f"margin:{v}")
             if bp and s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none")
             if s.get("flex_justify_content" + sfx) in _JUSTIFY: d.append(f"justify-content:{s['flex_justify_content' + sfx]}")

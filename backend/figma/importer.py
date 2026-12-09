@@ -313,6 +313,11 @@ class FigmaImporter:
         bg, kids = self._split_background(n, kids)
         if n.get("layoutMode") not in ("HORIZONTAL", "VERTICAL", "GRID"): kids = self._stack(kids)
         style = self._style(n, bg)  # a full-size background rectangle wins over the frame's own fill
+        if n.get("_render_bg") and len(self.render_assets) < self.max_renders:
+            # drawn shape under the layers (outlined card, icon circle, arrow...): Figma draws it, it becomes the background;
+            # its own fill colour would paint the whole box (an outline ring would turn into a solid block)
+            aid = self.render_assets.setdefault(n["_render_bg"], "gfx-" + _safe(n["_render_bg"]))
+            style["fills"] = [{"kind": "image", "asset_ref": aid}]
         auto = n.get("layoutMode") in ("HORIZONTAL", "VERTICAL", "GRID")
         if auto:
             layout = self._auto_layout(n)
@@ -374,6 +379,51 @@ class FigmaImporter:
         if _image_ref(k) and not k.get("children"): return True
         if k.get("type") in SHAPES: return True
         return k.get("type") in CONTAINERS and not k.get("_virtual") and not k.get("_stack") and self._all_shapes(k)
+
+    def _has_text(self, k: dict) -> bool:
+        return k.get("type") == "TEXT" or any(self._has_text(c) for c in k.get("children") or [])
+
+    def _art(self, k: dict) -> bool:
+        if k.get("_virtual"): return all(self._imagelike(c) for c in k.get("children") or [])
+        return self._imagelike(k) and not self._has_text(k)
+
+    def _section_colour(self, nid: str | None) -> str:
+        by = {d["id"]: d for d in self.nodes}
+        while nid in by:
+            fills = (by[nid].get("style") or {}).get("fills") or []
+            solid = [f["color"][:7] for f in fills if f.get("kind") == "solid" and f.get("color")]
+            if solid: return solid[0]
+            if any(f.get("kind") == "image" for f in fills): return "#000000"
+            nid = by[nid].get("parent_id")
+        return "#000000"
+
+    def _backdrops(self, row: list[dict], rid: str, parent: str, added: list[dict]):
+        """Phones stack columns, so a picture beside or behind the text would end up behind it (or as a tall empty
+        block). Keep it, centred and faded into the section colour, like the live sites do (inferred, phones only)."""
+        top = [d for d in added if d.get("parent_id") == rid]
+        me = next(d for d in reversed(self.nodes) if d["id"] == rid)
+        # artwork-only middle column between text columns (e.g. a rocket between service blocks)
+        if len(row) >= 3 and len(top) == len(row) and self._has_text(row[0]) and self._has_text(row[-1]) \
+                and all(self._art(k) for k in row[1:-1]):
+            art_ids = {d["id"] for d in top[1:-1]}
+            imgs = [d for d in added if d["type"] == "image" and d.get("asset_ref")
+                    and (d["id"] in art_ids or d.get("parent_id") in art_ids)]
+            if imgs:
+                big = max(imgs, key=lambda d: d["box"]["width"] * d["box"]["height"])
+                for d in top[1:-1]: d["hide_on"] = sorted(set(d.get("hide_on") or []) | {"mobile"})
+                me["mobile_backdrop"] = {"asset_ref": big["asset_ref"], "fade": self._section_colour(parent), "opacity": 0.6}
+                for d in added:
+                    if d["type"] == "text": d["text"]["align_mobile"] = "center"
+                return
+        # side-by-side text columns on a photo background: the photo's subject ends up behind the text on phones
+        if sum(1 for k in row if self._has_text(k)) >= 2:
+            sec = next((d for d in reversed(self.nodes) if d["id"] == parent), None)
+            fills = ((sec or {}).get("style") or {}).get("fills") or []
+            idx = next((i for i, f in enumerate(fills) if f.get("kind") == "image" and not str(f.get("asset_ref", "")).startswith("gfx-")), None)
+            if sec is not None and idx is not None and not any(f.get("kind") == "solid" for f in fills[idx + 1:]) \
+                    and not sec.get("mobile_backdrop"):
+                below = [f["color"][:7] for f in fills[:idx] if f.get("kind") == "solid" and f.get("color")]
+                sec["mobile_backdrop"] = {"asset_ref": None, "fade": below[-1] if below else "#000000", "opacity": 0.6}
 
     def _row_kind(self, row: list[dict], rb: dict) -> str | None:
         """Recognise a few common desktop patterns so phones get a sensible layout (all flagged as inferred)."""
@@ -445,6 +495,7 @@ class FigmaImporter:
         for k in row: self._child(k, rid)
         added = self.nodes[start:]
         self._place(rid, rb, "row")
+        self._backdrops(row, rid, parent, added)
         if kind == "images":
             total = sum(_box(k)["width"] for k in row) + 12 * (len(row) - 1)
             scale = min(1.0, 358 / total) if total else 1.0

@@ -35,7 +35,12 @@ def _eid(ir_id: str) -> str:
 
 def _dim(v: float, unit="px"): return {"unit": unit, "size": round(v, 2), "sizes": []}
 def _box4(t, r, b, l): return {"unit": "px", "top": str(t), "right": str(r), "bottom": str(b), "left": str(l), "isLinked": False}
-def _html_text(s: str) -> str: return html.escape(s, quote=False).replace("\n", "<br>")
+def _spaces(s: str) -> str:
+    """Figma keeps repeated spaces (e.g. 'About Us      Services'); HTML would collapse them into one."""
+    return re.sub(r" {2,}", lambda m: " " + "\u00a0" * (len(m.group(0)) - 1), s)
+
+
+def _html_text(s: str) -> str: return _spaces(html.escape(s, quote=False)).replace("\n", "<br>")
 
 
 def _span_html(tx, a: int, b: int) -> str:
@@ -43,7 +48,7 @@ def _span_html(tx, a: int, b: int) -> str:
     cuts = sorted({a, b} | {x for r in tx.runs for x in (r.start, r.end) if a < x < b})
     out = []
     for i, j in zip(cuts, cuts[1:]):
-        chunk = html.escape(tx.content[i:j], quote=False)
+        chunk = _spaces(html.escape(tx.content[i:j], quote=False))
         r = next((r for r in tx.runs if r.start <= i and j <= r.end), None)
         if r:
             st = ";".join(x for x in (f"color:{r.color}" if r.color else "", f"font-weight:{r.weight}" if r.weight else "",
@@ -194,6 +199,15 @@ class ElementorGenerator:
             if n.text.color: s["button_text_color"] = n.text.color
         fill = next((f for f in n.style.fills if f.kind == "solid" and f.color), None)
         if fill: s["background_color"] = fill.color
+        if (mb := n.mobile_backdrop):   # phones: picture kept behind the stacked text, faded into the section colour
+            s["background_background"] = "classic"
+            if mb.asset_ref and (url := self.asset_urls.get(mb.asset_ref, "")):
+                s.update(background_image_mobile={"url": url, "id": ""}, background_size_mobile="contain",
+                         background_position_mobile="center center", background_repeat_mobile="no-repeat")
+            if "background_overlay_color" not in s:
+                s.update(background_overlay_background="classic", background_overlay_color=mb.fade,
+                         background_overlay_opacity={"unit": "px", "size": 0, "sizes": []})
+                s["background_overlay_opacity_mobile"] = {"unit": "px", "size": mb.opacity, "sizes": []}
         if any(n.style.radius): s["border_radius"] = _box4(*n.style.radius)
         link = self._link(n)
         if link: s["link"] = link
@@ -291,6 +305,15 @@ class ElementorGenerator:
                 s["background_size"] = fit; s["background_position"] = "center center"; s["background_repeat"] = "no-repeat"
                 s["min_height"] = _dim(n.box.height)
             else: self._warn(n, "asset_unresolved", f"no file for background image {img.asset_ref!r}")
+        if (mb := n.mobile_backdrop):   # phones: picture kept behind the stacked text, faded into the section colour
+            s["background_background"] = "classic"
+            if mb.asset_ref and (url := self.asset_urls.get(mb.asset_ref, "")):
+                s.update(background_image_mobile={"url": url, "id": ""}, background_size_mobile="contain",
+                         background_position_mobile="center center", background_repeat_mobile="no-repeat")
+            if "background_overlay_color" not in s:
+                s.update(background_overlay_background="classic", background_overlay_color=mb.fade,
+                         background_overlay_opacity={"unit": "px", "size": 0, "sizes": []})
+                s["background_overlay_opacity_mobile"] = {"unit": "px", "size": mb.opacity, "sizes": []}
         if any(n.style.radius): s["border_radius"] = _box4(*n.style.radius)
         if fill and not ir.children(n.id): s["min_height"] = _dim(n.box.height)   # e.g. a divider line or colour block
         parent = self._by_id(ir).get(n.parent_id or "")

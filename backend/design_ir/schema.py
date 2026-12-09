@@ -33,6 +33,14 @@ class Layout(BaseModel):
     padding_unit: Literal["px", "%"] = "px"   # % = relative to the container width (scales with the screen)
 
 
+class MobileBackdrop(BaseModel):
+    """Phones only: a picture that would sit behind stacked text is kept but faded into the section colour
+    (asset_ref = artwork that moves from its own column into this container's background)."""
+    asset_ref: Optional[str] = None
+    fade: str = Field("#000000", pattern=r"^#[0-9a-fA-F]{6}$")
+    opacity: float = Field(0.6, ge=0, le=1)
+
+
 class Fill(BaseModel):
     kind: Literal["solid", "image", "gradient"] = "solid"
     color: Optional[str] = Field(None, pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
@@ -109,6 +117,7 @@ class Node(BaseModel):
     responsive: list[ResponsiveOverride] = []
     hide_on: list[Literal["tablet", "mobile"]] = []
     place: Optional[Place] = None
+    mobile_backdrop: Optional["MobileBackdrop"] = None
     confidence: float = Field(1.0, ge=0, le=1)
     warnings: list[Warning_] = []
     source: dict[str, Any] = Field(default_factory=dict, description="raw Figma node kept for traceability")

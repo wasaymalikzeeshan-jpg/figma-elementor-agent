@@ -1,5 +1,5 @@
 """Figma import tests. A fake client returns JSON shaped like the real Figma REST API."""
-import io, json, urllib.error
+import io, json, re, urllib.error
 import pytest
 from fastapi.testclient import TestClient
 from backend.figma.client import FigmaClient, FigmaError, parse_figma_url
@@ -491,3 +491,48 @@ def test_accuracy_data_has_figma_positions_and_figma_render(tmp_path, monkeypatc
     assert cl.get(f"/previews/{info.project_id}/qa.json").status_code == 401           # needs the app key
     assert cl.get(f"/previews/{info.project_id}/qa.json", headers={"x-api-key": "secret"}).json()["references"] == {"index": "figma-ref-index.png"}
     js = cl.get("/qa.js"); assert js.status_code == 200 and "F2EQA" in js.text and "extra_wrap" in js.text
+
+def test_drawn_card_shape_is_drawn_by_figma_not_filled_solid(tmp_path):
+    r = run("1:2", client=FakeClient(freeform_file())); m = by_fid(r)
+    card = m["card:stack"]                                     # outlined red card drawn as a vector group
+    assert [f.kind for f in card.style.fills] == ["image"] and card.style.fills[0].asset_ref == "gfx-card"
+    assert "gfx-card" in r.assets                              # Figma's render of the shape was downloaded
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    from backend.elementor.generator import _eid
+    rule = re.search(r"\.e-%s\{[^}]*\}" % _eid(card.id), html_).group(0)
+    assert "gfx-card" in rule and "background-size:contain" in rule and "background-color" not in rule
+
+def test_repeated_spaces_in_figma_text_are_kept():
+    from backend.elementor.generator import _html_text, _spaces
+    assert _spaces("About Us   Services") == "About Us   Services" and _spaces("a b") == "a b"
+    assert _html_text("A  <b>") == "A  &lt;b&gt;"
+
+def _phone_art_file():
+    R = lambda id, x, y, w, h, fills: {"id": id, "type": "RECTANGLE", "name": id, "absoluteBoundingBox": BB(x, y, w, h), "fills": fills}
+    vs = {"id": "vs", "type": "FRAME", "name": "Problem", "absoluteBoundingBox": BB(0, 0, 1920, 900), "fills": [], "children": [
+        R("vsbg", 0, 0, 1920, 900, [{"type": "SOLID", "color": RGB(0, 0, 0)}, {"type": "IMAGE", "imageRef": "ref_photo"}]),
+        text("l1", "Old way", 140, 200, 600, 60, size=40), text("l2", "Agencies promise.", 140, 300, 600, 200, size=20),
+        text("r1", "Our way", 1100, 200, 600, 60, size=40), text("r2", "We treat budget.", 1100, 300, 600, 200, size=20)]}
+    caps = {"id": "caps", "type": "FRAME", "name": "Caps", "absoluteBoundingBox": BB(0, 900, 1920, 900),
+            "fills": [{"type": "SOLID", "color": RGB(0.5, 0, 0)}], "children": [
+        text("c1", "Meta Ads", 140, 1100, 500, 60, size=40), text("c2", "We build funnels.", 140, 1180, 500, 120, size=20),
+        {"id": "rocket", "type": "GROUP", "name": "rocket", "absoluteBoundingBox": BB(800, 1000, 320, 700), "children": [
+            {"id": "rv", "type": "VECTOR", "name": "v", "absoluteBoundingBox": BB(800, 1000, 320, 700), "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}]}]},
+        text("c3", "Google Ads", 1300, 1100, 500, 60, size=40), text("c4", "Capture intent.", 1300, 1180, 500, 120, size=20)]}
+    return {"name": "Art", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+            "absoluteBoundingBox": BB(0, 0, 1920, 1800), "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}], "children": [vs, caps]}}
+
+def test_phones_keep_artwork_behind_stacked_text_faded(tmp_path):
+    r = run("1:2", client=FakeClient(_phone_art_file())); m = by_fid(r)
+    sec = next(n for n in r.ir.nodes if n.mobile_backdrop and not n.mobile_backdrop.asset_ref)   # photo section
+    assert sec.mobile_backdrop.fade == "#000000" and sec.mobile_backdrop.opacity == 0.6
+    rocket = m["rocket"]; row = next(n for n in r.ir.nodes if n.id == rocket.parent_id)
+    assert rocket.hide_on == ["mobile"] and row.mobile_backdrop.asset_ref == rocket.asset_ref
+    assert row.mobile_backdrop.fade == "#800000"                                 # faded into the section's red
+    assert m["c3"].text.align_mobile == "center"
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    desktop, phone = html_.split("@media (max-width:767px)", 1)
+    assert "linear-gradient(#00000099,#00000099)" in phone and "#00000099" not in desktop   # desktop exactly as Figma
+    assert "linear-gradient(#80000099,#80000099),url(" in phone and "100% 100%,contain" in phone
