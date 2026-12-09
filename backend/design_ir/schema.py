@@ -30,6 +30,7 @@ class Layout(BaseModel):
     cross_align: Literal["start", "center", "end", "stretch"] = "start"
     grid_columns: Optional[int] = Field(None, ge=1)
     wrap: bool = False
+    padding_unit: Literal["px", "%"] = "px"   # % = relative to the container width (scales with the screen)
 
 
 class Fill(BaseModel):
@@ -68,6 +69,7 @@ class Text(BaseModel):
     list_lines: list[bool] = []       # per line: is it a bullet point?
     stroke_color: Optional[str] = Field(None, pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")  # outlined text
     stroke_width: float = Field(0, ge=0, le=20)
+    box_pad: tuple[float, float] = (0, 0)   # space above/below the lines inside a fixed-height Figma text box
 
 
 class ResponsiveOverride(BaseModel):
@@ -79,6 +81,15 @@ class ResponsiveOverride(BaseModel):
 
 class Warning_(BaseModel):
     code: str; message: str
+
+
+class Place(BaseModel):
+    """Exact spot of a layer inside a free-form (no Auto Layout) parent, as % of the parent's width, so the
+    desktop layout matches Figma at the design width and scales proportionally on smaller screens."""
+    mt: float = 0        # margin-top, % of parent width (negative = overlaps the previous layer, as in Figma)
+    ml: float = 0        # margin-left, % of parent width
+    w: float = Field(0, ge=0)   # width, % of parent width
+    mobile_mt: float = 0  # margin-top on phones, px
 
 
 class Node(BaseModel):
@@ -97,6 +108,7 @@ class Node(BaseModel):
     link_url: Optional[str] = Field(None, pattern=r"^(https?://|#|mailto:)", description="external link")
     responsive: list[ResponsiveOverride] = []
     hide_on: list[Literal["tablet", "mobile"]] = []
+    place: Optional[Place] = None
     confidence: float = Field(1.0, ge=0, le=1)
     warnings: list[Warning_] = []
     source: dict[str, Any] = Field(default_factory=dict, description="raw Figma node kept for traceability")

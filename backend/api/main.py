@@ -135,7 +135,8 @@ def figma_import(body: FigmaImportRequest, request: Request):
         result = FigmaImporter(make_figma_client(body.figma_token), key).run(node)
     except FigmaError as e: raise HTTPException(400, str(e))
     title = body.title or result.title
-    try: info = request.app.state.store.create(result.ir, profile=_profile(body.elementor_version), title=title, assets=result.assets)
+    try: info = request.app.state.store.create(result.ir, profile=_profile(body.elementor_version), title=title,
+                                               assets=result.assets, references=result.references)
     except BuildError as e: raise HTTPException(422, f"Preview could not be built: {e}")
     out = _out(request, info)
     out.update(title=title, figma_pages=result.pages, warnings=_group(result.warnings + info.warnings))
@@ -152,6 +153,13 @@ def _group(ws: list[dict]) -> list[dict]:
     return list(out.values())
 
 
+@app.get("/previews/{pid}/qa.json", dependencies=[Depends(require_key)])
+def qa_data(pid: str, request: Request):
+    """Figma positions of every element + Figma's own render, for the accuracy check in the dashboard."""
+    try: return request.app.state.store.qa(pid)
+    except PreviewNotFound: raise HTTPException(404, "not found")
+
+
 @app.post("/figma/raw", dependencies=[Depends(require_key)])
 def figma_raw(body: FigmaImportRequest):
     """Download the raw Figma JSON for this link (for troubleshooting conversions). Token not stored."""
@@ -166,9 +174,15 @@ def figma_raw(body: FigmaImportRequest):
 
 # ---------------------------------------------------------------- dashboard
 DASHBOARD = Path(__file__).with_name("dashboard.html")
-DASHBOARD_HEADERS = {"Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+DASHBOARD_HEADERS = {"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
                      "img-src 'self' data:; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
                      "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex", "Cache-Control": "no-store"}
+
+
+@app.get("/qa.js", include_in_schema=False)
+def qa_js():
+    return Response(Path(__file__).with_name("qa.js").read_bytes(), media_type="text/javascript; charset=utf-8",
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
 
 @app.get("/", include_in_schema=False)

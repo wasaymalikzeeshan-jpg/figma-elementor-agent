@@ -49,6 +49,14 @@ summary{cursor:pointer;font-weight:600}
 .status{font-size:13px;color:var(--muted)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#aaa;margin-right:6px}
 .dot.ok{background:var(--ok)}
+.qa{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.qa .score{font-size:28px;font-weight:700}
+.qa .good{color:var(--ok)}.qa .bad{color:var(--err)}
+.qa table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+.qa td,.qa th{text-align:left;padding:4px 6px;border-top:1px solid var(--line)}
+.qa .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.stage img.ref{position:absolute;top:0;left:50%;transform-origin:50% 0;pointer-events:none}
+#qaframe{position:absolute;left:-100000px;top:0;height:1000px;border:0}
 </style>
 </head>
 <body>
@@ -97,15 +105,27 @@ summary{cursor:pointer;font-weight:600}
           </div>
           <a class="btn" id="open" target="_blank" rel="noopener">Open ↗</a>
           <button id="zip">Download Elementor ZIP</button>
+          <button id="qago">Check accuracy</button>
         </div>
       </div>
       <div class="pages" id="pages"></div>
       <div class="stage" id="stage"><iframe id="frame" title="Website preview"></iframe></div>
       <p class="meta" id="meta"></p>
       <details id="wbox"><summary id="wsum"></summary><div id="wlist"></div></details>
+      <div class="qa" id="qa" hidden>
+        <div class="row"><span class="score" id="qascore"></span><span class="meta" id="qasum"></span></div>
+        <div class="row" id="qaovl" hidden>
+          <label class="check"><input type="checkbox" id="ovl"> Show Figma design on top</label>
+          <label class="check">Figma opacity <input type="range" id="ovlop" min="0" max="100" value="50" aria-label="Figma opacity"></label>
+        </div>
+        <details><summary>Screen sizes</summary><table id="qaw"></table></details>
+        <details><summary id="qaworstsum">Elements out of place</summary><table id="qaworst"></table></details>
+      </div>
     </div>
   </section>
 </main>
+<iframe id="qaframe" title="Accuracy check" aria-hidden="true" tabindex="-1"></iframe>
+<script src="/qa.js"></script>
 <script>
 (function(){
   const $ = id => document.getElementById(id);
@@ -222,6 +242,7 @@ summary{cursor:pointer;font-weight:600}
   function showResult(res, title){
     current = {pid:res.project_id, base:base(res), pages:res.pages || ["index"], title, expires:res.expires_at};
     page = current.pages[0];
+    $("qa").hidden = true; if (overlay) { overlay.remove(); overlay = null; }
     $("empty").hidden = true; $("view").hidden = false;
     $("rtitle").textContent = title || "Preview";
     const pg = $("pages"); pg.innerHTML = "";
@@ -255,6 +276,7 @@ summary{cursor:pointer;font-weight:600}
   window.addEventListener("resize", fit);
   document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click", () => {
     document.querySelectorAll(".seg button").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+    if (overlay) { overlay.remove(); overlay = null; $("ovl").checked = false; }
     device = {w:+b.dataset.w, h:+b.dataset.h}; fit();
   }));
   $("zip").addEventListener("click", async () => {
@@ -269,6 +291,73 @@ summary{cursor:pointer;font-weight:600}
   });
 
   // ---------- recent list (this browser only)
+
+  // ---------- accuracy check: positions vs Figma (desktop) + layout problems at every screen width
+  let qaRef = null, overlay = null, baseLines = null;
+  function cell(tr, text, tag){ const c = document.createElement(tag || "td"); c.textContent = text; tr.appendChild(c); return c; }
+  function frameReady(f, src){ return new Promise(ok => { f.onload = () => ok(); f.src = src; }); }
+  function settle(win){ return new Promise(ok => win.requestAnimationFrame(() => setTimeout(ok, 120))); }
+  async function fontsReady(win){ try { await win.document.fonts.ready; } catch(e){} }
+  $("qago").addEventListener("click", async () => {
+    if (!current || !window.F2EQA) return;
+    const b = $("qago"); b.disabled = true; b.textContent = "Checking…";
+    try {
+      const r = await fetch("/previews/" + current.pid + "/qa.json", {headers:{"x-api-key":$("appkey").value.trim()}});
+      if (!r.ok) throw new Error(r.status === 401 ? "Paste your app key first." : "This preview has no Figma data to compare (status " + r.status + ").");
+      const data = await r.json(); const ref = (data.layout || {})[page];
+      const f = $("qaframe");
+      $("qa").hidden = false;
+      if (ref) {
+        f.style.width = ref.frame.w + "px";
+        await frameReady(f, current.base + file()); await fontsReady(f.contentWindow); await settle(f.contentWindow);
+        const a = F2EQA.accuracy(f.contentWindow, ref); baseLines = F2EQA.lines(f.contentWindow, ref);
+        $("qascore").textContent = a.score + "%"; $("qascore").className = "score " + (a.score >= 98 ? "good" : "bad");
+        $("qasum").textContent = a.matched + " of " + a.total + " elements match Figma (" + a.tolerance + "). Median offset " +
+          a.medianOffset + "px. Page height " + a.pageHeight + "px vs Figma " + Math.round(a.figmaHeight) + "px.";
+        const t = $("qaworst"); t.innerHTML = "";
+        $("qaworstsum").textContent = a.worst.length ? "Elements out of place (" + a.worst.length + ")" : "Elements out of place (none)";
+        if (a.worst.length) { const h = document.createElement("tr"); ["Element","Off by (x, y)","Size diff (w, h)"].forEach(x => cell(h, x, "th")); t.appendChild(h); }
+        a.worst.forEach(w => { const tr = document.createElement("tr");
+          cell(tr, (w.kind || "") + ": " + (w.name || w.eid));
+          cell(tr, w.missing ? "missing" : w.dx + ", " + w.dy + " px"); cell(tr, w.missing ? "" : w.dw + ", " + w.dh + " px"); t.appendChild(tr); });
+      } else {
+        await frameReady(f, current.base + file());
+        $("qascore").textContent = "–"; $("qascore").className = "score";
+        $("qasum").textContent = "No Figma positions for this page (it was not imported from Figma), so only screen sizes were checked.";
+      }
+      if (!ref) baseLines = null;
+      const wt = $("qaw"); wt.innerHTML = ""; const h = document.createElement("tr");
+      ["Width","Errors","Warnings","What"].forEach(x => cell(h, x, "th")); wt.appendChild(h);
+      let bad = 0, warn = 0;
+      for (const w of F2EQA.WIDTHS) {
+        f.style.width = w + "px"; await settle(f.contentWindow);
+        const res = F2EQA.responsive(f.contentWindow, w, baseLines); bad += res.errors; warn += res.warnings;
+        const tr = document.createElement("tr"); cell(tr, w + "px"); cell(tr, res.errors); cell(tr, res.warnings);
+        cell(tr, res.issues.slice(0, 3).map(i => i.message || i.code).join(" · ") || "OK"); wt.appendChild(tr);
+      }
+      $("qasum").textContent += " Screen sizes: " + (bad ? bad + " errors found." : "no errors at " + F2EQA.WIDTHS.length + " widths.") +
+        (warn ? " " + warn + " warnings (see Screen sizes)." : "");
+      qaRef = ref && (data.references || {})[page] ? {img: current.base + "assets/" + data.references[page], w: ref.frame.w, h: ref.frame.h} : null;
+      $("qaovl").hidden = !qaRef; $("ovl").checked = false; showOverlay();
+    } catch(e) { show("err", e.message || "Accuracy check failed."); }
+    finally { b.disabled = false; b.textContent = "Check accuracy"; }
+  });
+  function showOverlay(){
+    if (overlay) { overlay.remove(); overlay = null; }
+    if (!qaRef || !$("ovl").checked) { fit(); return; }
+    device = {w:qaRef.w, h:qaRef.h};               // whole page at Figma's frame width, design laid on top
+    document.querySelectorAll(".seg button").forEach(x => x.setAttribute("aria-pressed", "false"));
+    fit();
+    overlay = document.createElement("img"); overlay.className = "ref"; overlay.alt = "Figma design";
+    overlay.src = qaRef.img; overlay.style.width = qaRef.w + "px"; overlay.style.height = qaRef.h + "px";
+    overlay.style.transform = $("frame").style.transform; overlay.style.opacity = $("ovlop").value / 100;
+    $("stage").appendChild(overlay);
+  }
+  $("ovl").addEventListener("change", () => {
+    if (!$("ovl").checked) { device = {w:1440,h:900}; document.querySelectorAll(".seg button").forEach((x,i) => x.setAttribute("aria-pressed", String(i === 0))); }
+    showOverlay();
+  });
+  $("ovlop").addEventListener("input", () => { if (overlay) overlay.style.opacity = $("ovlop").value / 100; });
   function list(){ try { return JSON.parse(store.get("f2e_recent") || "[]"); } catch(e){ return []; } }
   function remember(res, title){
     const l = list().filter(x => x.pid !== res.project_id);

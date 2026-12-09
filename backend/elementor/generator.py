@@ -114,10 +114,12 @@ class ElementorGenerator:
             slug = "index" if i == 0 else _slug(title, taken)
             pg = Page(iid, slug, title); pages.append(pg); self.page_by_ir[iid] = pg
         for pg, (_, _, nodes) in zip(pages, specs):
+            self._frame_w = max((n.box.width for n in nodes if n.box), default=0)
             pg.elements = [self._node(ir, n) for n in nodes]
         return pages
 
     def generate(self, ir: DesignIR) -> list[dict]:
+        self._frame_w = max((n.box.width for n in ir.nodes if n.parent_id is None and n.box), default=0)
         return [self._node(ir, n) for n in ir.nodes if n.parent_id is None]
 
     def _node(self, ir: DesignIR, n: Node) -> dict:
@@ -142,11 +144,28 @@ class ElementorGenerator:
                 s[f"typography_font_size_{bp}"] = _dim(f)
                 if tx.line_height: s[f"typography_line_height_{bp}"] = _dim(round(tx.line_height * f / tx.font_size, 1))
         if tx.letter_spacing is not None: s["typography_letter_spacing"] = _dim(tx.letter_spacing)
+        self._fluid(tx, s)
         return s
+
+    def _fluid(self, tx, s: dict):
+        """Desktop layouts are % of the Figma frame width, so on a laptop narrower than the frame everything gets
+        narrower. Text shrinks with it (down to a readable floor) so lines that fit in Figma still fit; at the
+        frame width and wider it is exactly the Figma size. Tablet/phone keep their own px sizes."""
+        W = getattr(self, "_frame_w", 0) or 0
+        if W <= 1100 or self.p.version < (3, 18, 0) or tx.font_size < 13: return
+        S = tx.font_size; lo = round(max(12.0, S * 0.6), 1)
+        s["typography_font_size"] = {"unit": "custom", "size": f"clamp({lo:g}px, {round(S / W * 100, 4):g}vw, {S:g}px)", "sizes": []}
+        if tx.line_height: s["typography_line_height"] = _dim(round(tx.line_height / S, 3), "em")
+        for bp in ("tablet", "mobile"):
+            s.setdefault(f"typography_font_size_{bp}", _dim(S))
+            if tx.line_height: s.setdefault(f"typography_line_height_{bp}", _dim(tx.line_height))
 
     def _text(self, n: Node, eid: str) -> dict:
         tx = n.text; assert tx
         s = self._typo(tx)
+        if any(tx.box_pad):
+            s["_padding"] = {"unit": "px", "top": str(tx.box_pad[0]), "right": "0", "bottom": str(tx.box_pad[1]), "left": "0", "isLinked": False}
+            s["_padding_mobile"] = {"unit": "px", "top": "0", "right": "0", "bottom": "0", "left": "0", "isLinked": False}
         if tx.auto_width: s["_flex_size"] = "none"; s["_flex_size_mobile"] = "shrink"   # one line on desktop; may wrap on phones
         if n.box.width > 0 and not tx.auto_width:  # keep the Figma text width (shrinks on small screens)
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(n.box.width)
@@ -189,14 +208,46 @@ class ElementorGenerator:
         if n.box.height > 500 and "width_mobile" not in st: st["width_mobile"] = _dim(max(120, round(n.box.width * 0.5)))   # tall illustrations: smaller on phones
         return self._widget(eid, "image", st)
 
+    def _place(self, s: dict, n: Node, container: bool):
+        """Exact Figma offset/width (as % of the parent width); on phones small px margins and full width."""
+        p = n.place
+        if p is None: return
+        mk = "margin" if container else "_margin"
+        s[mk] = {"unit": "%", "top": str(p.mt), "right": "0", "bottom": "0", "left": str(p.ml), "isLinked": False}
+        s[mk + "_mobile"] = {"unit": "px", "top": str(p.mobile_mt), "right": "0", "bottom": "0", "left": "0", "isLinked": False}
+        auto = n.text is not None and n.text.auto_width and n.type != NodeType.BUTTON
+        if auto and p.w > 0:   # one-line text: its Figma width + 3% so it never wraps on desktop
+            s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(round(p.w * 1.03, 3), "%")
+            s["_element_custom_width_mobile"] = _dim(100, "%")
+        if container:
+            s["width"] = _dim(p.w, "%"); s.setdefault("width_mobile", _dim(100, "%"))
+        elif not auto and p.w > 0:
+            s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(p.w, "%")
+            if n.type == NodeType.IMAGE: s["_element_custom_width_mobile"] = _dim(n.box.width)
+            else: s["_element_custom_width_mobile"] = _dim(100, "%")
+
     def _widget(self, eid, wtype, settings) -> dict:
         n = getattr(self, "_current", None)
         if n is not None:
             for bp in n.hide_on: settings[f"hide_{bp}"] = f"hidden-{bp}"
+            self._place(settings, n, False)
+            if wtype == "image":   # Figma "Fill": the image takes the frame's exact size and is cropped, never stretched
+                settings["height"] = _dim(n.box.height); settings["object-fit"] = "cover"
+                settings["height_tablet"] = {"unit": "px", "size": "", "sizes": []}; settings["height_mobile"] = {"unit": "px", "size": "", "sizes": []}
+            if wtype == "image" and n.place is not None:
+                settings["width"] = _dim(100, "%")   # image fills its (exactly sized) widget box
+                for o in n.responsive:
+                    if o.box: settings["_element_custom_width_" + o.breakpoint] = _dim(o.box.width)
+            if wtype == "button" and n.place is not None:   # Figma button box: full widget width, height via padding
+                fs = n.text.font_size if n.text else 16
+                v = max(0.0, round((n.box.height - fs * 1.2) / 2, 1))
+                settings["align"] = "justify"
+                settings["text_padding"] = {"unit": "px", "top": str(v), "right": "0", "bottom": str(v), "left": "0", "isLinked": False}
         return {"id": eid, "elType": "widget", "widgetType": wtype, "settings": settings, "elements": []}
 
     def _layout_settings(self, L: Layout, sfx: str) -> dict:
-        s = {"padding" + sfx: _box4(*L.padding),
+        pad = _box4(*L.padding); pad["unit"] = L.padding_unit
+        s = {"padding" + sfx: pad,
              "flex_gap" + sfx: {"unit": "px", "column": str(L.gap), "row": str(L.gap), "isLinked": True}}
         if L.mode == "flex":
             s["flex_direction" + sfx] = L.direction
@@ -241,10 +292,12 @@ class ElementorGenerator:
                 s["min_height"] = _dim(n.box.height)
             else: self._warn(n, "asset_unresolved", f"no file for background image {img.asset_ref!r}")
         if any(n.style.radius): s["border_radius"] = _box4(*n.style.radius)
+        if fill and not ir.children(n.id): s["min_height"] = _dim(n.box.height)   # e.g. a divider line or colour block
         parent = self._by_id(ir).get(n.parent_id or "")
         if parent is not None and parent.type == NodeType.PAGE: s["overflow"] = "hidden"   # the Figma frame crops its content
         if parent is not None and parent.type != NodeType.PAGE and 0 < n.box.width < 0.95 * parent.box.width:
             s["width"] = _dim(n.box.width)  # e.g. a card or a button-like box: don't stretch it to full width
         for bp in n.hide_on: s[f"hide_{bp}"] = f"hidden-{bp}"
+        if n.place is not None: s.pop("width", None); self._place(s, n, True)
         kids = [self._node(ir, c) for c in ir.children(n.id)]
         return {"id": eid, "elType": "container", "isInner": n.parent_id is not None, "settings": s, "elements": kids}

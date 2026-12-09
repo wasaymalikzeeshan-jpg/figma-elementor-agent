@@ -40,6 +40,30 @@ def _sniff(kind: str, data: bytes) -> bool:
 def _hash(t: str) -> str: return hashlib.sha256(t.encode()).hexdigest()
 
 
+def layout_reference(ir: DesignIR, pages: list[Page]) -> dict:
+    """Where every text / image / button sits in the Figma frame (relative to the frame), keyed by element id.
+    The QA module compares this with where the browser actually draws each element."""
+    from backend.elementor.generator import _eid
+    by_id = {n.id: n for n in ir.nodes}
+    def page_of(n):
+        while n.parent_id and n.parent_id in by_id: n = by_id[n.parent_id]
+        return n
+    out: dict[str, dict] = {}
+    for p in pages:
+        pn = by_id.get(p.ir_id)
+        if pn is None or pn.type.value != "page": continue
+        f = pn.box; els = {}
+        for n in ir.nodes:
+            rule = n.type.value == "container" and not any(m.parent_id == n.id for m in ir.nodes) and \
+                any(f.kind == "solid" for f in n.style.fills)          # divider lines and colour blocks count too
+            if (n.type.value not in ("text", "image", "button") and not rule) or page_of(n).id != pn.id: continue
+            els[_eid(n.id)] = {"x": round(n.box.x - f.x, 1), "y": round(n.box.y - f.y, 1), "w": round(n.box.width, 1),
+                               "h": round(n.box.height, 1), "kind": "line/block" if rule else n.type.value,
+                               "name": (n.text.content if n.text else n.name)[:60]}
+        out[p.slug] = {"frame": {"w": f.width, "h": f.height}, "elements": els}
+    return out
+
+
 class PreviewStore:
     def __init__(self, root: Path, ttl: int = 86400, clock: Callable[[], float] = time.time, max_versions: int = 10):
         self.root, self.ttl, self.clock, self.max_versions = Path(root), ttl, clock, max_versions
@@ -63,7 +87,7 @@ class PreviewStore:
         return m
 
     def _build(self, pid: str, version: int, ir: DesignIR, profile: ElementorProfile, title: str,
-               assets: dict[str, bytes]) -> tuple[list[Page], list[dict]]:
+               assets: dict[str, bytes], references: list[bytes | None] | None = None) -> tuple[list[Page], list[dict]]:
         vdir = self._dir(pid) / f"v{version}"
         warnings: list[dict] = []; files: dict[str, str] = {}
         (vdir / "assets").mkdir(parents=True)
@@ -85,19 +109,24 @@ class PreviewStore:
         for p in pages:
             (vdir / f"{p.slug}.html").write_text(r.render_page(p.title, p.elements))
             warnings += [{"node": p.ir_id, "code": "render_issue", "message": m} for m in r.issues]
+        refs: dict[str, str] = {}
+        for i, (p, data) in enumerate(zip(pages, references or [])):
+            if data and len(data) <= MAX_ASSET and _sniff("png", data):
+                name = f"figma-ref-{p.slug}.png"; (vdir / "assets" / name).write_bytes(data); refs[p.slug] = name
         links = "".join(f'<li><a href="{p.slug}.html">{_html.escape(p.title)}</a></li>' for p in pages)
         (vdir / "_pages.html").write_text(
             f'<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex"><title>Preview</title><h1>{_html.escape(title)}</h1><ul>{links}</ul>')
         (vdir / "document.json").write_text(json.dumps({
             "title": title, "profile": list(profile.version), "warnings": warnings, "id_map": gen.id_map,
-            "assets": files, "pages": [{"ir_id": p.ir_id, "slug": p.slug, "title": p.title, "elements": p.elements} for p in pages]}))
+            "assets": files, "pages": [{"ir_id": p.ir_id, "slug": p.slug, "title": p.title, "elements": p.elements} for p in pages],
+            "qa": {"layout": layout_reference(ir, pages), "references": refs}}))
         return pages, warnings
 
     def create(self, ir: DesignIR, *, profile: ElementorProfile, title: str = "Untitled",
-               assets: dict[str, bytes] | None = None) -> PreviewInfo:
+               assets: dict[str, bytes] | None = None, references: list[bytes | None] | None = None) -> PreviewInfo:
         pid, token = secrets.token_hex(8), secrets.token_urlsafe(24)
         self._dir(pid).mkdir(parents=True)
-        try: pages, warns = self._build(pid, 1, ir, profile, title, assets or {})
+        try: pages, warns = self._build(pid, 1, ir, profile, title, assets or {}, references)
         except Exception: shutil.rmtree(self._dir(pid), ignore_errors=True); raise
         exp = self.clock() + self.ttl
         self._save_meta(pid, {"token_sha256": _hash(token), "expires_at": exp, "current": 1, "versions": [1], "title": title})
@@ -131,6 +160,11 @@ class PreviewStore:
         if base not in f.parents or not f.is_file(): raise PreviewNotFound()
         ctype = {"html": "text/html; charset=utf-8", "png": "image/png", "jpg": "image/jpeg", "svg": "image/svg+xml"}[f.suffix[1:]]
         return f.read_bytes(), ctype
+
+    def qa(self, pid: str) -> dict:
+        m = self._live_meta(pid); vdir = self._dir(pid) / f"v{m['current']}"
+        doc = json.loads((vdir / "document.json").read_text())
+        return doc.get("qa") or {"layout": {}, "references": {}}
 
     def export_zip(self, pid: str) -> bytes:
         m = self._live_meta(pid); vdir = self._dir(pid) / f"v{m['current']}"

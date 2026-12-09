@@ -30,10 +30,37 @@ def _px(d) -> str | None:
     return None if f is None else f"{f:g}px"
 
 
+_CLAMP = re.compile(r"clamp\(\d{1,3}(\.\d+)?px, \d{1,2}(\.\d+)?vw, \d{1,3}(\.\d+)?px\)")
+
+
+def _fs(d) -> str | None:
+    """Font size: px, or the generator's fluid clamp(px, vw, px) custom value (validated, nothing else passes)."""
+    if isinstance(d, dict) and d.get("unit") == "custom":
+        v = str(d.get("size", "")); return v if _CLAMP.fullmatch(v) else None
+    return _px(d)
+
+
+def _lh(d) -> str | None:
+    if isinstance(d, dict) and d.get("unit") == "em":
+        f = _n(d.get("size")); return f"{f:g}em" if f is not None and 0 < f < 10 else None
+    return _px(d)
+
+
+def _unit(d) -> str:
+    return "%" if isinstance(d, dict) and d.get("unit") == "%" else "px"
+
+
+def _len(d) -> str | None:
+    """{"unit": "px"|"%", "size": n} -> "npx" / "n%"."""
+    f = _n(d.get("size")) if isinstance(d, dict) else None
+    return None if f is None else f"{f:g}{_unit(d)}"
+
+
 def _sides(d) -> str | None:
     if not isinstance(d, dict): return None
     vals = [_n(d.get(k, 0)) for k in ("top", "right", "bottom", "left")]
-    return None if None in vals else " ".join(f"{v:g}px" for v in vals)
+    u = _unit(d)
+    return None if None in vals else " ".join(f"{v:g}{u}" for v in vals)
 
 
 def _safe_href(u: str, internal: dict[str, str]) -> str:
@@ -103,17 +130,19 @@ class PreviewRenderer:
 
     def _typo(self, s: dict) -> list[str]:
         d = []
-        if s.get("_element_width") == "initial" and (w := _px(s.get("_element_custom_width"))):
-            d += [f"width:{w}", "max-width:100%"]
+        if s.get("_element_width") == "initial" and (w := _len(s.get("_element_custom_width"))):
+            d += [f"width:{w}", "max-width:none" if w.endswith("%") else "max-width:100%"]
+        if (v := _sides(s.get("_margin"))): d.append(f"margin:{v}")
+        if (v := _sides(s.get("_padding"))): d.append(f"padding:{v}")
         fam = s.get("typography_font_family")
         if isinstance(fam, str) and _FONT.match(fam):
             d.append(f'font-family:"{fam}",sans-serif')
             w = _n(s.get("typography_font_weight"))
             self.fonts.setdefault(fam, set()).add(int(w) if w and 100 <= w <= 900 else 400)
-        if (v := _px(s.get("typography_font_size"))): d.append(f"font-size:{v}")
+        if (v := _fs(s.get("typography_font_size"))): d.append(f"font-size:{v}")
         w = _n(s.get("typography_font_weight"))
         if w is not None and 100 <= w <= 900: d.append(f"font-weight:{int(w)}")
-        if (v := _px(s.get("typography_line_height"))): d.append(f"line-height:{v}")
+        if (v := _lh(s.get("typography_line_height"))): d.append(f"line-height:{v}")
         if (v := _px(s.get("typography_letter_spacing"))): d.append(f"letter-spacing:{v}")
         if s.get("align") in _ALIGN: d.append(f"text-align:{s['align']}")
         if s.get("_flex_size") == "none": d.append("flex:0 0 auto")
@@ -127,6 +156,11 @@ class PreviewRenderer:
             d = ["flex:0 1 auto"] if s.get(f"_flex_size_{bp}") == "shrink" else []
             if s.get(f"align_{bp}") in _ALIGN: d.append(f"text-align:{s[f'align_{bp}']}")
             if isinstance(s.get("image"), dict) and (v := _px(s.get(f"width_{bp}"))): d.append(f"width:{v}")
+            if isinstance(s.get("image"), dict) and isinstance(s.get(f"height_{bp}"), dict) and s[f"height_{bp}"].get("size") == "":
+                d.append("height:auto")
+            if (v := _len(s.get(f"_element_custom_width_{bp}"))): d.append(f"width:{v}")
+            if (v := _sides(s.get(f"_margin_{bp}"))): d.append(f"margin:{v}")
+            if (v := _sides(s.get(f"_padding_{bp}"))): d.append(f"padding:{v}")
             if s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none!important")
             if (v := _px(s.get(f"typography_font_size_{bp}"))): d.append(f"font-size:{v}")
             if (v := _px(s.get(f"typography_line_height_{bp}"))): d.append(f"line-height:{v}")
@@ -146,9 +180,11 @@ class PreviewRenderer:
             sfx = f"_{bp}" if bp else ""
             d = []
             if not bp:
-                w = _px(s.get("width"))
+                w = _len(s.get("width"))
                 d += ["display:grid" if s.get("container_type") == "grid" else "display:flex", "box-sizing:border-box",
-                      f"width:{w}" if w else "width:100%", "max-width:100%"]
+                      f"width:{w}" if w else "width:100%", "max-width:none" if w and w.endswith("%") else "max-width:100%",
+                      "flex-shrink:0" if w and w.endswith("%") else ""]
+                d = [x for x in d if x]
                 if s.get("flex_wrap") == "wrap": d.append("flex-wrap:wrap")
                 if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
                 bg = s.get("background_image") if isinstance(s.get("background_image"), dict) else {}
@@ -166,7 +202,8 @@ class PreviewRenderer:
                 d.append(f"gap:{r:g}px {c:g}px")
             if s.get("flex_direction" + sfx) in ("row", "column"): d.append(f"flex-direction:{s['flex_direction' + sfx]}")
             if bp and s.get("flex_wrap" + sfx) == "wrap": d.append("flex-wrap:wrap")
-            if bp and (v := _px(s.get("width" + sfx))): d.append(f"width:{v}")
+            if bp and (v := _len(s.get("width" + sfx))): d.append(f"width:{v}")
+            if (v := _sides(s.get("margin" + sfx))): d.append(f"margin:{v}")
             if bp and s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none")
             if s.get("flex_justify_content" + sfx) in _JUSTIFY: d.append(f"justify-content:{s['flex_justify_content' + sfx]}")
             if s.get("flex_align_items" + sfx) in _ALIGN_ITEMS: d.append(f"align-items:{s['flex_align_items' + sfx]}")
@@ -192,7 +229,10 @@ class PreviewRenderer:
             self._rule("", cls, d)
             return f'<div class="{cls} e-text">{self._clean_html(s.get("editor"))}</div>'
         if wt == "button":
-            d = ["display:inline-block", "padding:12px 24px", "text-decoration:none"] + self._typo(s)
+            full = s.get("align") == "justify"
+            pad = _sides(s.get("text_padding")) or "12px 24px"
+            d = ["display:block" if full else "display:inline-block", f"padding:{pad}", "text-decoration:none"] + self._typo(s)
+            if full: d.append("text-align:center")
             if _HEX.match(str(s.get("button_text_color", ""))): d.append(f"color:{s['button_text_color']}")
             if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
             if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
@@ -205,12 +245,16 @@ class PreviewRenderer:
         if wt in ("image", "icon"):
             img = s.get("image") if isinstance(s.get("image"), dict) else {}
             src = self._asset_src(str(img.get("url", "")))
-            w = _px(s.get("width")) or "auto"
+            w = (_len(s.get("_element_custom_width")) if s.get("_element_width") == "initial" else None) or _px(s.get("width")) or "auto"
+            mg = _sides(s.get("_margin"))
             if not src:
                 self.issues.append(f"{e.get('id')}: image has no resolvable asset")
                 self._rule("", cls, [f"width:{w}", "min-height:80px", "border:2px dashed #c00", "max-width:100%"])
                 return f'<div class="{cls} e-missing-image" role="img" aria-label="missing image"></div>'
-            self._rule("", cls, [f"width:{w}", "max-width:100%", "height:auto", "display:block"])
+            h = _px(s.get("height"))
+            fit = "object-fit:cover" if s.get("object-fit") == "cover" else ""
+            self._rule("", cls, [x for x in [f"width:{w}", "max-width:100%", f"height:{h}" if h else "height:auto", fit, "display:block"] if x]
+                       + ([f"margin:{mg}"] if mg else []))
             return f'<img class="{cls}" src="{html.escape(src, quote=True)}" alt="">'
         self.issues.append(f"{e.get('id')}: widget {wt!r} not renderable in preview")
         return ""
@@ -227,7 +271,7 @@ class PreviewRenderer:
     def render_page(self, title: str, elements: list[dict]) -> str:
         self.css = {}; self.issues = []; self.fonts = {}
         body = "".join(self._el(e) for e in elements if isinstance(e, dict))
-        parts = ["*{box-sizing:border-box}body{margin:0}.e-container>.e-container{min-width:0}.e-text p,.e-text ul{margin:0}.e-text ul{padding-left:1.2em}"]
+        parts = ["*{box-sizing:border-box}body{margin:0}.e-container>.e-container{min-width:0}.e-text p,.e-text ul{margin:0}.e-text ul{padding-left:1.5em}"]
         for bp, maxw in BREAKPOINTS:
             rules = self.css.get(bp, [])
             if rules: parts.append("".join(rules) if maxw is None else f"@media (max-width:{maxw}px){{{''.join(rules)}}}")

@@ -62,6 +62,13 @@ def _radius(n: dict) -> list[float]:
     r = float(n.get("cornerRadius") or 0); return [r, r, r, r]
 
 
+SLACK = 1.03   # one-line text gets 3% spare width so a tiny font-metric difference never wraps it
+
+
+def _one_line(d: dict) -> bool:
+    return d.get("type") == "text" and bool((d.get("text") or {}).get("auto_width"))
+
+
 def _case(t: str, case) -> str:
     if case == "UPPER": return t.upper()
     if case == "LOWER": return t.lower()
@@ -81,6 +88,7 @@ class ImportResult:
     warnings: list[dict]
     title: str
     pages: list[str] = field(default_factory=list)
+    references: list[bytes | None] = field(default_factory=list)   # Figma's render of each page frame (PNG)
 
 
 class FigmaImporter:
@@ -162,8 +170,9 @@ class FigmaImporter:
             b = _box(k)
             if rows:
                 last = rows[-1]; top = min(_box(n)["y"] for n in last); bot = max(_box(n)["y"] + _box(n)["height"] for n in last)
-                overlap = min(bot, b["y"] + b["height"]) - max(top, b["y"])
-                if overlap > 0.5 * min(b["height"] or 1, (bot - top) or 1): last.append(k); continue
+                h = max(b["height"], 1.0)
+                overlap = min(bot, b["y"] + h) - max(top, b["y"])
+                if overlap >= 0.5 * min(h, (bot - top) or 1): last.append(k); continue
             rows.append([k])
         return [sorted(r, key=lambda n: _box(n)["x"]) for r in rows]
 
@@ -326,12 +335,40 @@ class FigmaImporter:
                           "box": _box(n), "layout": layout, "style": style, **self._link(n),
                           "responsive": self._mobile(layout, [k for r in rows for k in r], full=self._full_width(n))}):
             return
-        fb, pl = _box(n), layout["padding"][3]
+        fb = _box(n)
         for i, row in enumerate(rows):
-            off = self._bounds(row)["x"] - fb["x"] - pl
-            indent = not auto and layout["cross_align"] == "start" and off > 8
-            if len(row) == 1 and not indent: self._child(row[0], nid)
-            else: self._row(row, nid, f"{nid}-row{i}", fb, indent=round(min(off, 600), 1) if indent else 0)
+            if len(row) == 1: self._child(row[0], nid)
+            else: self._row(row, nid, f"{nid}-row{i}", fb)
+        if not auto: self._place(nid, fb, "column")
+
+    def _place(self, cid: str, box: dict, direction: str):
+        """Give every direct child its exact Figma offset (margins) and width, as % of this container's width.
+        The container itself gets no gap/padding: spacing comes only from the measured offsets."""
+        me = next(d for d in reversed(self.nodes) if d["id"] == cid)
+        kids = [d for d in self.nodes if d.get("parent_id") == cid]
+        W = max(box["width"], 1.0); pct = lambda v: round(v / W * 100, 3)
+        if direction == "column":
+            prev = box["y"]
+            for d in kids:
+                b = d["box"]; mt = b["y"] - prev; ml = b["x"] - box["x"]
+                d["place"] = {"mt": pct(mt), "ml": pct(ml), "w": pct(b["width"]), "mobile_mt": round(min(max(mt, 0), 32), 1)}
+                prev = b["y"] + b["height"]
+            bottom = max(0.0, box["y"] + box["height"] - prev)
+        else:
+            prev = box["x"]; low = box["y"]
+            for i, d in enumerate(kids):
+                b = d["box"]; ml = b["x"] - prev; mt = b["y"] - box["y"]
+                d["place"] = {"mt": pct(mt), "ml": pct(ml), "w": pct(b["width"]), "mobile_mt": 0 if i == 0 else 16}
+                prev = b["x"] + b["width"] * (SLACK if _one_line(d) else 1); low = max(low, b["y"] + b["height"])
+            bottom = max(0.0, box["y"] + box["height"] - low)
+        L = me["layout"]
+        # (CSS % padding is measured against the PARENT's width, so the leftover bottom space stays in px)
+        L.update(gap=0, padding=[0, 0, round(bottom, 1), 0], padding_unit="px", main_align="start", cross_align="start")
+        for o in me.get("responsive") or []:
+            ol = o.get("layout")
+            if not ol: continue
+            ol["padding_unit"] = "px"
+            if ol.get("direction") == "column": ol["gap"] = 0   # phones: spacing comes from each child's mobile margin
 
     def _imagelike(self, k: dict) -> bool:
         if _image_ref(k) and not k.get("children"): return True
@@ -356,9 +393,10 @@ class FigmaImporter:
         out: list[list[dict]] = []
         for r in rows:
             prev = out[-1] if out else None
-            n = len(self._columns(r))
-            if prev and n > 1 and len(self._columns(prev)) == n and len(self._columns(prev + r)) == n:
-                out[-1] = prev + r
+            pc = len(self._columns(prev)) if prev else 0
+            close = prev and self._bounds(r)["y"] - (self._bounds(prev)["y"] + self._bounds(prev)["height"]) < 80
+            if prev and pc > 1 and close and len(self._columns(prev + r)) == pc:
+                out[-1] = prev + r   # what directly follows inside the same columns continues those columns
             else: out.append(list(r))
         return out
 
@@ -406,6 +444,7 @@ class FigmaImporter:
         start = len(self.nodes)
         for k in row: self._child(k, rid)
         added = self.nodes[start:]
+        self._place(rid, rb, "row")
         if kind == "images":
             total = sum(_box(k)["width"] for k in row) + 12 * (len(row) - 1)
             scale = min(1.0, 358 / total) if total else 1.0
@@ -435,12 +474,20 @@ class FigmaImporter:
             or next((_hex(f.get("color"), f.get("opacity", 1)) for f in n.get("strokes") or [] if f.get("type") == "SOLID" and f.get("visible", True) is not False), None)
         w = int(round(float(st.get("fontWeight") or 400) / 100.0) * 100)
         lh = st.get("lineHeightPx"); ls = st.get("letterSpacing")
+        bh = _box(n)["height"]; pad = (0.0, 0.0)
+        if lh and st.get("textAutoResize") not in ("WIDTH_AND_HEIGHT", "HEIGHT") and bh > 0:
+            if bh < float(lh): lh = bh                                   # one line in a box shorter than the line height
+            else:
+                lines = max(1, int(bh // float(lh))); spare = bh - lines * float(lh)
+                if spare > 0.5:
+                    va = st.get("textAlignVertical", "TOP")
+                    pad = (spare / 2, spare / 2) if va == "CENTER" else (spare, 0.0) if va == "BOTTOM" else (0.0, spare)
         text = {"content": content, "font_family": _font(st.get("fontFamily")),
                 "font_size": float(st.get("fontSize") or 16) or 16, "font_weight": max(100, min(900, w)),
                 "line_height": round(float(lh), 2) if lh else None,
                 "letter_spacing": round(float(ls), 2) if ls else None,
                 "color": color, "align": TEXT_ALIGN.get(st.get("textAlignHorizontal"), "left"),
-                "auto_width": st.get("textAutoResize") == "WIDTH_AND_HEIGHT"}
+                "auto_width": st.get("textAutoResize") == "WIDTH_AND_HEIGHT", "box_pad": [round(pad[0], 1), round(pad[1], 1)]}
         text["runs"] = self._runs(n, len(content))
         lt = n.get("lineTypes") or []
         if any(t in ("UNORDERED", "ORDERED") for t in lt):
@@ -511,6 +558,15 @@ class FigmaImporter:
             if _image_ref(n) and not n.get("children"): return self._image_fill(n, parent, _image_ref(n))
             if not n.get("_stack") and not n.get("_virtual") and self._all_shapes(n) and b["width"] <= 2400 and b["height"] <= 2400: return self._rendered(n, parent)
             return self._container(n, parent)
+        if t == "LINE" and (b["height"] < 1 or b["width"] < 1):
+            col = next((_hex(f.get("color"), f.get("opacity", 1)) for f in n.get("strokes") or []
+                        if f.get("type") == "SOLID" and f.get("visible", True) is not False), None)
+            if col:
+                w = max(1.0, float(n.get("strokeWeight") or 1)); horiz = b["height"] < 1
+                box = dict(b, y=b["y"] - w / 2, height=w) if horiz else dict(b, x=b["x"] - w / 2, width=w)
+                self._add({"id": "n" + _safe(n["id"]), "figma_id": n["id"], "parent_id": parent, "type": "container",
+                           "name": n.get("name", "Line"), "box": box, "style": {"fills": [{"kind": "solid", "color": col}]}})
+                return
         if t in SHAPES:
             ref = _image_ref(n)
             if ref: return self._image_fill(n, parent, ref)
@@ -547,6 +603,18 @@ class FigmaImporter:
                 put(aid, f"figma-render:{fid}", blob)
         return assets, data
 
+    def _references(self, frame_ids: list[str]) -> list[bytes | None]:
+        """Figma's own picture of each page, used only for side-by-side comparison (never exported)."""
+        try: urls = self.c.render_nodes(self.key, frame_ids, scale=1)
+        except FigmaError as e:
+            self._warn("", "reference_unavailable", f"Couldn't get Figma's picture of the design for comparison: {e}")
+            return [None] * len(frame_ids)
+        out = []
+        for fid in frame_ids:
+            try: out.append(self.c.download(urls[fid]) if urls.get(fid) else None)
+            except FigmaError: out.append(None)
+        return out
+
     # ---------------------------------------------------------------- entry
     def run(self, node_id: str | None = None) -> ImportResult:
         frames, title = self._page_frames(node_id)
@@ -558,12 +626,13 @@ class FigmaImporter:
             self._add({"id": pid, "figma_id": fr["id"], "type": "page", "name": fr.get("name") or pid, "box": _box(fr)})
             self._container(fr, pid, ir_type="section", ir_id="body-" + _safe(fr["id"]))
         assets, data = self._fetch_assets()
+        refs = self._references([fr["id"] for fr in frames])
         try:
             ir = DesignIR.model_validate({"project_id": self.key, "source_file_key": self.key, "fidelity": "structured",
                                           "nodes": self.nodes, "assets": assets})
         except ValueError as e:
             raise FigmaError(f"The design couldn't be converted: {str(e)[:300]}")
-        return ImportResult(ir, data, self.warnings, title, names)
+        return ImportResult(ir, data, self.warnings, title, names, refs)
 
 
 def import_figma(url: str, token: str, client: FigmaClient | None = None) -> ImportResult:

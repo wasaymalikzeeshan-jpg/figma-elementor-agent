@@ -1,4 +1,4 @@
-import base64, io, json, os, re, zipfile
+import base64, io, json, re, zipfile
 import pytest
 from fastapi.testclient import TestClient
 from backend.design_ir.schema import *

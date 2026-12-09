@@ -3,7 +3,7 @@ import io, json, urllib.error
 import pytest
 from fastapi.testclient import TestClient
 from backend.figma.client import FigmaClient, FigmaError, parse_figma_url
-from backend.figma.importer import FigmaImporter, import_figma
+from backend.figma.importer import FigmaImporter
 from backend.elementor.generator import ElementorGenerator
 from backend.elementor.profiles import ElementorProfile
 from backend.preview.store import PreviewStore
@@ -70,7 +70,7 @@ class FakeClient:
         if not n: raise FigmaError("That frame (node-id) wasn't found in the file.")
         return {"name": self.f["name"], "document": n}
     def image_fills(self, key): return {"ref_photo": "https://s3-alpha.figma.com/img/photo"}
-    def render_nodes(self, key, ids): return {i: f"https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/{i}" for i in ids}
+    def render_nodes(self, key, ids, scale=2): return {i: f"https://figma-alpha-api.s3.us-west-2.amazonaws.com/images/{i}" for i in ids}
     def download(self, url): self.downloads.append(url); return JPG if "photo" in url else PNG
 
 
@@ -117,9 +117,10 @@ def test_free_layout_background_rows_and_warning():
     r = run(); m = by_fid(r); hero = m["1:20"]
     assert hero.style.fills[0].color == "#1A1A33"           # full-size first rectangle -> background
     assert "1:21" not in m                                   # ...and not rendered as a layer
-    assert hero.layout.direction == "column" and hero.layout.cross_align == "center"
+    assert hero.layout.direction == "column" and hero.layout.gap == 0      # spacing comes from exact offsets
     row = m["1:24:row"]                                       # two buttons side by side -> one row
     assert row.layout.direction == "row" and m["1:24"].parent_id == row.id == m["1:26"].parent_id
+    assert m["1:26"].place.ml == round(20 / 320 * 100, 3)     # 20px gap after the first 150px button (row is 320 wide)
     assert any(w["code"] == "layout_approximated" and w["node"] == "1:20" for w in r.warnings)
 
 def test_button_detection_and_page_link():
@@ -135,7 +136,8 @@ def test_images_and_icons_become_assets():
     assert photo.type.value == "image" and icon.type.value == "image"
     kinds = {a.id: a.kind for a in r.ir.assets}
     assert kinds[photo.asset_ref] == "jpg" and kinds[icon.asset_ref] == "png"
-    assert r.assets[photo.asset_ref] == JPG and r.assets[icon.asset_ref] == PNG and len(c.downloads) == 2
+    assert r.assets[photo.asset_ref] == JPG and r.assets[icon.asset_ref] == PNG
+    assert len(c.downloads) == 4 and len(r.references) == 2   # 2 assets + Figma's render of the 2 page frames
 
 def test_link_to_single_frame_imports_one_page():
     r = run("2:1"); pages = [n for n in r.ir.nodes if n.type.value == "page"]
@@ -225,10 +227,9 @@ def test_dashboard_is_served(api):
 
 def test_mobile_layout_is_inferred_and_flagged():
     m = by_fid(run()); hero = m["1:20"]
-    assert hero.layout.padding[1] > 100                          # desktop keeps the Figma spacing
+    assert m["1:22"].place.ml == round(420 / 1440 * 100, 3)      # desktop keeps the exact Figma offset (420px in)
     mob = hero.responsive[0]
     assert mob.breakpoint == "mobile" and mob.inferred and mob.layout.padding[1] == 16 and mob.layout.padding[3] == 16
-    assert m["1:24:row"].layout.main_align == "center"           # centred buttons stay centred
     nav = m["1:10"]                                              # narrow row (logo + icon) stays a row on phones
     assert all(o.layout.direction == "row" for o in nav.responsive)
 
@@ -278,7 +279,8 @@ def test_text_on_photo_becomes_children_of_image_background():
     hero = m["2:20:stack"]
     assert hero.type.value == "container" and hero.style.fills[0].kind == "image"
     assert m["2:21"].parent_id == hero.id and m["2:22"].parent_id == hero.id
-    assert hero.layout.padding[0] == 100 and hero.layout.padding[3] == 200   # text keeps its offset on the photo
+    p = m["2:21"].place                                          # text keeps its offset on the photo (1440 wide)
+    assert p.mt == round(100 / 1440 * 100, 3) and p.ml == round(200 / 1440 * 100, 3)
 
 def test_overlaps_render_on_top_with_background_image(tmp_path):
     r = run(client=FakeClient(overlap_file())); st = PreviewStore(tmp_path)
@@ -307,8 +309,8 @@ def test_api_raw_figma_download_for_troubleshooting(api):
 def test_layers_keep_their_left_offset():
     m = by_fid(run(client=FakeClient(overlap_file())))
     title = m["2:2"]; wrap = next(n for n in run(client=FakeClient(overlap_file())).ir.nodes if n.id == title.parent_id)
-    assert wrap.name == "Row" and wrap.layout.padding[3] == 80          # 80px in from the frame edge, as in Figma
-    assert wrap.responsive and wrap.responsive[0].layout.padding[3] == 16  # ...but only 16px on phones
+    assert title.place.ml == round(80 / 1440 * 100, 3)           # 80px in from the frame edge, as in Figma
+    assert wrap.responsive and wrap.responsive[0].layout.padding[3] == 16  # ...and 16px from the screen edge on phones
 
 
 # ------------------------------------------------------------------ free-form (no Auto Layout) pages like real designs
@@ -429,3 +431,63 @@ def test_phone_header_badges_and_stats(tmp_path):
     hdr = m["logo:row"] if "logo:row" in m else next(n for n in m.values() if n.id == m["logo"].parent_id)
     assert hdr.responsive[0].layout.direction == "row"                                  # ...stays one row
     assert m["sc0"].text.align_mobile == "center"                                       # stats centred on phones
+
+
+# ---------- laptop widths, image cropping, accuracy-check data
+def _flat(els):
+    for e in els:
+        yield e; yield from _flat(e.get("elements", []))
+
+def _settings(r, fid):
+    from backend.elementor.generator import _eid
+    m = by_fid(r); pages = ElementorGenerator(PROFILE).generate_pages(r.ir)
+    want = _eid(m[fid].id)
+    return next(e["settings"] for p in pages for e in _flat(p.elements) if e["id"] == want)
+
+def test_desktop_text_scales_with_narrower_laptop_screens(tmp_path):
+    r = run("1:2", client=FakeClient(freeform_file()))
+    s = _settings(r, "t1")                                        # 80px headline in a 1920 frame
+    assert s["typography_font_size"] == {"unit": "custom", "size": "clamp(48px, 4.1667vw, 80px)", "sizes": []}
+    assert s["typography_line_height"]["unit"] == "em"             # line spacing follows the text size
+    assert s["typography_font_size_mobile"]["size"] == 32           # phones keep their own px size
+    s2 = _settings(r, "t2")                                        # 25px body text: own px size on tablet/phone too
+    assert s2["typography_font_size_tablet"]["size"] == 25 and s2["typography_font_size"]["size"].startswith("clamp(15px")
+    old = ElementorGenerator(ElementorProfile.from_version("3.16.0")).generate_pages(r.ir)   # no custom units before 3.18
+    assert not any(isinstance(e["settings"].get("typography_font_size"), dict) and e["settings"]["typography_font_size"].get("unit") == "custom"
+                   for p in old for e in _flat(p.elements))
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert "font-size:clamp(48px, 4.1667vw, 80px)" in html_
+
+def test_renderer_only_accepts_the_generators_clamp_values():
+    from backend.preview.renderer import _fs, _lh
+    assert _fs({"unit": "custom", "size": "clamp(12px, 0.8333vw, 16px)"}) == "clamp(12px, 0.8333vw, 16px)"
+    for bad in ("clamp(1px, 1vw, 2px);background:url(x)", "calc(100vw)", "expression(alert(1))", "16px} body{display:none"):
+        assert _fs({"unit": "custom", "size": bad}) is None
+    assert _lh({"unit": "em", "size": 1.25}) == "1.25em" and _lh({"unit": "em", "size": 99}) is None
+
+def test_images_keep_figma_frame_size_and_crop_instead_of_stretching(tmp_path):
+    r = run("1:2", client=FakeClient(freeform_file()))
+    s = _settings(r, "badge")
+    assert s["height"]["size"] == 130 and s["object-fit"] == "cover" and s["height_mobile"]["size"] == ""
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert "object-fit:cover" in html_ and "height:auto" in html_       # phones go back to natural height
+
+def test_accuracy_data_has_figma_positions_and_figma_render(tmp_path, monkeypatch):
+    c = FakeClient(freeform_file()); r = run("1:2", client=c)
+    st = PreviewStore(tmp_path); info = st.create(r.ir, profile=PROFILE, title="x", assets=r.assets, references=[PNG])
+    q = st.qa(info.project_id)
+    page = q["layout"]["index"]
+    assert page["frame"] == {"w": 1920, "h": 2000}
+    from backend.elementor.generator import _eid
+    t1 = page["elements"][_eid(by_fid(r)["t1"].id)]
+    assert (t1["x"], t1["y"], t1["w"], t1["kind"]) == (160, 300, 1000, "text")
+    assert q["references"] == {"index": "figma-ref-index.png"}
+    assert st.get_file(info.project_id, info.token, "assets/figma-ref-index.png")[0] == PNG
+    monkeypatch.setenv("F2E_API_KEY", "secret")
+    from backend.api.main import app
+    app.state.store = st; cl = TestClient(app)
+    assert cl.get(f"/previews/{info.project_id}/qa.json").status_code == 401           # needs the app key
+    assert cl.get(f"/previews/{info.project_id}/qa.json", headers={"x-api-key": "secret"}).json()["references"] == {"index": "figma-ref-index.png"}
+    js = cl.get("/qa.js"); assert js.status_code == 200 and "F2EQA" in js.text and "extra_wrap" in js.text
