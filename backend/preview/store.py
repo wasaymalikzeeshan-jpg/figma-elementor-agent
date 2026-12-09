@@ -107,7 +107,8 @@ class PreviewStore:
             if mp.exists(): os.utime(mp)
             else: mp.parent.mkdir(exist_ok=True); mp.write_bytes(data)
             media[name] = mname
-        gen = ElementorGenerator(profile, {aid: ASSET_BASE + n for aid, n in files.items()})
+        gen = ElementorGenerator(profile, {aid: ASSET_BASE + n for aid, n in files.items()},
+                                 {aid: assets[aid] for aid in files})   # small images inside HTML blocks are embedded
         pages = gen.generate_pages(ir)
         errs = [e for p in pages for e in validate_document(p.elements, profile)]
         if errs: raise BuildError("; ".join(errs[:5]))
@@ -183,7 +184,11 @@ class PreviewStore:
         def fix(v):
             if isinstance(v, dict): return {k: fix(x) for k, x in v.items()}
             if isinstance(v, list): return [fix(x) for x in v]
-            return swap.get(v, v) if isinstance(v, str) else v
+            if not isinstance(v, str): return v
+            if v in swap: return swap[v]
+            if ASSET_BASE in v:   # an image address inside an HTML block
+                for a, b in swap.items(): v = v.replace(a, b)
+            return v
         pages = [Page(p["ir_id"], p["slug"], p["title"], fix(p["elements"])) for p in doc["pages"]]
         assets = {n: (vdir / "assets" / n).read_bytes() for n in doc["assets"].values()}
         return build_package(pages, assets, doc["warnings"], ElementorProfile.from_version(".".join(map(str, doc["profile"]))), doc["title"],

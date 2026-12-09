@@ -8,7 +8,7 @@ Preview and export are built from the same stored `document.json`; a test assert
 **Put it online:** see [documentation/DEPLOY.md](documentation/DEPLOY.md) (GitHub + Render, free).
 **Run on Windows:** double-click `start-windows.bat`, then open http://127.0.0.1:8000/ (app key: `local-dev-only-please-change`).
 
-## Verified (`python -m pytest tests`: 95 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
+## Verified (`python -m pytest tests`: 103 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
 - **Web dashboard** at `/`: app key, Figma link + token, Convert, Desktop/Tablet/Mobile preview, page switcher,
   conversion notes, Elementor ZIP download, recent previews, demo button that needs no Figma
 - **Check accuracy** (dashboard button, `backend/api/qa.js`): measures every text/image/button against its Figma
@@ -21,7 +21,12 @@ Preview and export are built from the same stored `document.json`; a test assert
 - **Elementor-faithful output:** paragraph spacing zeroed inline (themes add margins), explicit no-wrap rows
   (Elementor wraps rows on phones by default), row items keep their Figma width, phone-only artwork stored where
   Elementor's importer picks it up
-- **Phones:** tall Figma line spacing capped when headings wrap; ticker/marquee rows (running past the page edge)
+- **Live-site motion (free Elementor, no Pro):** header menu text -> hamburger menu on phones (HTML widget, no
+  JavaScript; links /about-us/ etc. + phone number); ticker strips -> endlessly scrolling lines in alternating
+  directions (HTML widget, CSS); statistics such as $125M+ -> Elementor Counter widget counting up over 2 s; the main
+  headline's last two words type themselves out (CSS on an ordinary heading). Dashboard switch "Add live-site
+  animations" (API `animations: false`) keeps everything static; the phone menu is always added
+- **Phones:** a small icon with its label (e.g. a step icon and "STEP 1") stays side by side; tall Figma line spacing capped when headings wrap; ticker/marquee rows (running past the page edge)
   show one phrase per line sized to the screen; artwork behind stacked text kept but faded
 - **Exact placement:** free-form layers keep their Figma offsets as % of the frame width (negative margins keep
   overlaps); text scales between 1025px and the frame width (CSS clamp, Elementor 3.18+ custom unit) so laptop

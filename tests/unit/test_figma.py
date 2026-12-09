@@ -74,8 +74,8 @@ class FakeClient:
     def download(self, url): self.downloads.append(url); return JPG if "photo" in url else PNG
 
 
-def run(node=None, client=None):
-    return FigmaImporter(client or FakeClient(), "AbCdEfGhIjKlMn").run(node)
+def run(node=None, client=None, animate=True):
+    return FigmaImporter(client or FakeClient(), "AbCdEfGhIjKlMn", animate=animate).run(node)
 
 
 # ------------------------------------------------------------------ URL parsing
@@ -562,8 +562,8 @@ def _ticker_file():
     return {"name": "T", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
             "absoluteBoundingBox": BB(0, 0, 1920, 400), "fills": [{"type": "SOLID", "color": RGB(1, 1, 1)}], "children": rows}}
 
-def test_ticker_row_running_past_the_page_edge_stays_one_line_on_phones(tmp_path):
-    r = run("1:2", client=FakeClient(_ticker_file())); m = by_fid(r)
+def test_ticker_row_running_past_the_page_edge_stays_one_line_on_phones(tmp_path):   # animations switched off
+    r = run("1:2", client=FakeClient(_ticker_file()), animate=False); m = by_fid(r)
     row = next(n for n in r.ir.nodes if n.id == m["t1"].parent_id)
     mob = row.responsive[0].layout
     assert mob.direction == "row" and not mob.wrap and m["t1"].text.one_line and m["t2"].text.one_line
@@ -596,7 +596,7 @@ def test_export_links_images_to_the_app_so_elementor_imports_them(tmp_path, monk
     app.state.store = st; cl = TestClient(app)
     img = cl.get(f"/media/{name}"); assert img.status_code == 200 and img.content == data   # public: WordPress fetches it
     assert "sandbox" in img.headers["content-security-policy"]
-    for bad in ("../meta.json", "abc.png", name.replace(".png", ".html")): assert cl.get(f"/media/{bad}").status_code == 404
+    for bad in ("../meta.json", "abc.png", name.rsplit(".", 1)[0] + ".html"): assert cl.get(f"/media/{bad}").status_code == 404
     zz = cl.get(f"/previews/{info.project_id}/export.zip", headers={"x-api-key": "secret"})
     assert "https://f2e.example.com/media/" in zipfile.ZipFile(io.BytesIO(zz.content)).read("templates/index.json").decode()
 
@@ -607,3 +607,116 @@ def test_old_public_image_copies_are_cleaned_after_30_days(tmp_path):
     for f in files: os.utime(f, (now[0], now[0]))
     now[0] += 29 * 86400; st.cleanup_expired(); assert all(f.exists() for f in files)
     now[0] += 2 * 86400; st.cleanup_expired(); assert not any(f.exists() for f in files)
+
+
+# ---------- live-site motion: scrolling ticker, phone menu, count-up numbers, typing headline
+def test_ticker_strip_becomes_an_endless_scrolling_line(tmp_path):
+    r = run("1:2", client=FakeClient(_ticker_file())); m = by_fid(r)
+    assert "t1" not in m and "t2" not in m                                       # one block instead of separate words
+    mq = next(n for n in r.ir.nodes if n.type.value == "embed")
+    e = mq.embed
+    assert e.kind == "marquee" and [i.text for i in e.items if i.text] == ["FACEBOOK ADS", "GOOGLE ADS"] and not e.reverse
+    assert any(i.asset_ref for i in e.items) and e.font_size == 110
+    row = next(n for n in r.ir.nodes if n.id == mq.parent_id)
+    assert row.box.x == 0 and row.box.width <= 1920                               # clipped to the page, scrolls inside it
+    s = _settings(r, None, mq.id)
+    assert "f2e-mq-track" in s["html"] and "data:image/" in s["html"] or "https://x.test/" in s["html"]
+    assert "<script" not in s["html"] and s["_element_custom_width"]["size"] == 100
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    page = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert "@keyframes f2e-mq" in page and page.count("FACEBOOK ADS") == 2       # set repeated for a seamless loop
+
+def test_second_ticker_line_scrolls_the_other_way():
+    f = _ticker_file(); doc = f["document"]
+    doc["children"] += [text("t3", "TIKTOK ADS", -300, 250, 900, 90, size=110), text("t4", "SEO", 800, 250, 1400, 90, size=110)]
+    r = run("1:2", client=FakeClient(f))
+    lines = [n.embed for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "marquee"]
+    assert [e.reverse for e in lines] == [False, True]
+
+def _header_file():
+    logo = {"id": "logo", "type": "RECTANGLE", "name": "logo", "absoluteBoundingBox": BB(160, 40, 200, 80), "fills": [{"type": "IMAGE", "imageRef": "ref_photo"}]}
+    icon = {"id": "ph", "type": "RECTANGLE", "name": "phone icon", "absoluteBoundingBox": BB(1440, 60, 38, 38), "fills": [{"type": "IMAGE", "imageRef": "ref_icon"}]}
+    nav = text("nav", "About Us      Services      Case Study", 970, 70, 400, 26, size=20)
+    phone = text("tel", "(925)\u00a0391-0389", 1500, 66, 260, 35, size=35)
+    return {"name": "H", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+            "absoluteBoundingBox": BB(0, 0, 1920, 600), "fills": [{"type": "SOLID", "color": RGB(0, 0, 0)}],
+            "children": [logo, nav, icon, phone]}}
+
+def test_header_menu_becomes_a_hamburger_on_phones(tmp_path):
+    r = run("1:2", client=FakeClient(_header_file())); m = by_fid(r)
+    menu = next(n for n in r.ir.nodes if n.type.value == "embed")
+    assert [l.label for l in menu.embed.links] == ["About Us", "Services", "Case Study", "(925) 391-0389"]
+    assert [l.href for l in menu.embed.links] == ["/about-us/", "/services/", "/case-study/", "tel:9253910389"]
+    assert m["nav"].hide_on == ["mobile"] and m["ph"].hide_on == ["mobile"] and not m["logo"].hide_on
+    s = _settings(r, None, menu.id)
+    assert s["hide_desktop"] == "hidden-desktop" and s["hide_tablet"] == "hidden-tablet" and "hide_mobile" not in s
+    assert "<details>" in s["html"] and 'href="/services/"' in s["html"] and "<script" not in s["html"]
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    page = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert 'class="f2e-menu"' in page and "Case Study</a>" in page
+
+def test_menu_links_cannot_carry_scripts():
+    from backend.elementor.embeds import safe_href
+    for bad in ("javascript:alert(1)", "data:text/html,x", "//evil.com", "http://x.com", "/a b"): assert safe_href(bad) == "#"
+    for ok in ("/about-us/", "tel:+19253910389", "#top", "https://example.com/x"): assert safe_href(ok) == ok
+
+def test_statistics_count_up_with_elementors_counter_widget(tmp_path):
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 400), "fills": [], "children": [
+             text("a", "$125M+", 160, 100, 340, 90, size=90), text("b", "4.5X", 900, 100, 200, 90, size=90),
+             text("c", "Since 1947", 1400, 100, 300, 40, size=20)]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    a, b = m["a"].text.counter, m["b"].text.counter
+    assert (a.prefix, a.value, a.suffix, a.decimals) == ("$", 125, "M+", 0) and (b.value, b.suffix, b.decimals) == (4.5, "X", 1)
+    assert m["c"].text.counter is None                                             # small/ordinary text stays text
+    s = _settings(r, "a")
+    assert s["ending_number"] == 125 and s["starting_number"] == 0 and s["prefix"] == "$" and s["suffix"] == "M+"
+    assert s["duration"] == 2000 and s["typography_number_font_size"]["size"] == 90 or s["typography_number_font_size"]["unit"] == "custom"
+    assert _settings(r, "b")["ending_number"] == 4.5
+    assert run("1:2", client=FakeClient(f), animate=False).ir.nodes and by_fid(run("1:2", client=FakeClient(f), animate=False))["a"].text.counter is None
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    page = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert "<span>$</span><span>125</span><span>M+</span>" in page                # preview shows the final number
+
+def test_main_headline_types_its_last_words(tmp_path):
+    f = {"name": "T", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 900), "fills": [], "children": [
+             text("t1", "We Turn Ad Spend Into Infinite Revenue.", 160, 300, 1000, 280, size=80, weight=700),
+             text("t2", "Small print under the headline text here", 160, 700, 800, 40, size=25)]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    h = m["t1"]
+    assert h.text.typing == "Infinite Revenue." and m["t2"].text.typing is None
+    s = _settings(r, "t1")
+    assert f'<span class="f2e-type" style="--n:{len(h.text.typing)}">' in s["title"]
+    style = next(n for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "style")
+    st = _settings(r, None, style.id)
+    assert "@keyframes f2e-type" in st["html"] and st["hide_mobile"] == "hidden-mobile"
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    page = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    assert 'class="f2e-type"' in page and "@keyframes f2e-type" in page
+
+def test_icon_and_label_side_by_side_stay_together_on_phones():
+    from backend.figma.importer import _beside
+    icon, label = {"x": 234, "y": 5493, "width": 94, "height": 94}, {"x": 351, "y": 5506, "width": 152, "height": 70}
+    assert _beside(icon, label)                                                  # STEP 1 next to its icon
+    assert not _beside(icon, {"x": 351, "y": 5700, "width": 152, "height": 70})    # below, not beside
+    assert not _beside(icon, {"x": 351, "y": 5506, "width": 400, "height": 70})    # pair too wide for a phone
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 600), "fills": [], "children": [
+             {"id": "card", "type": "FRAME", "name": "card", "absoluteBoundingBox": BB(156, 100, 418, 400), "fills": [], "children": [
+                 {"id": "ic", "type": "RECTANGLE", "name": "icon", "absoluteBoundingBox": BB(234, 100, 94, 94), "fills": [{"type": "IMAGE", "imageRef": "ref_icon"}]},
+                 text("lb", "STEP 1", 351, 113, 152, 70, size=50),
+                 text("bd", "We build a roadmap.", 183, 260, 289, 99, size=23)]}]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    p = m["lb"].place; row = next(n for n in r.ir.nodes if n.id == m["lb"].parent_id)
+    assert row.responsive[0].layout.direction == "row" and not row.responsive[0].layout.wrap   # not stacked on phones
+    assert p.mobile_ml == 351 - 234 - 94 and p.mobile_mt == 13                    # Figma gap and top offset kept
+    s = _settings(r, "lb")
+    assert s["_margin_mobile"]["left"] == "23" and s["_element_custom_width_mobile"]["unit"] == "px"
+    assert m["bd"].place.mobile_ml is None
+
+def test_phone_menu_is_just_the_button_on_phones():
+    r = run("1:2", client=FakeClient(_header_file()))
+    menu = next(n for n in r.ir.nodes if n.type.value == "embed")
+    s = _settings(r, None, menu.id)
+    assert s["_element_custom_width_mobile"]["size"] == 44 and s["_margin_mobile"]["left"] == "0"

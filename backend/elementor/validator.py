@@ -3,7 +3,7 @@ import re
 from .profiles import ElementorProfile
 
 HEX7 = re.compile(r"^[0-9a-f]{7}$")
-WIDGETS = {"heading", "text-editor", "image", "button", "icon", "html"}
+WIDGETS = {"heading", "text-editor", "image", "button", "icon", "html", "counter"}
 
 
 def validate_document(elements: list[dict], profile: ElementorProfile | None = None) -> list[str]:

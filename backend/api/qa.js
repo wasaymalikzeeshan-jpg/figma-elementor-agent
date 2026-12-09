@@ -92,8 +92,10 @@
     var sw = doc.documentElement.scrollWidth;
     if (sw > width + 1) add("error", "horizontal_scroll", null, "Page is " + sw + "px wide on a " + width + "px screen (sideways scrolling).");
 
-    var texts = Array.prototype.filter.call(doc.querySelectorAll("h1,h2,h3,h4,h5,h6,.e-text,.e-button"), function (e) { return shown(win, e); });
-    var media = Array.prototype.filter.call(doc.querySelectorAll("img"), function (e) { return shown(win, e); });
+    var texts = Array.prototype.filter.call(doc.querySelectorAll("h1,h2,h3,h4,h5,h6,.e-text,.e-button,.f2e-menu summary"), function (e) { return shown(win, e); });
+    var media = Array.prototype.filter.call(doc.querySelectorAll("img"), function (e) {
+      return shown(win, e) && !e.closest(".f2e-mq");   // ticker pictures scroll off the edge on purpose
+    });
 
     // content running off the screen (not counting things the design deliberately crops)
     texts.concat(media).forEach(function (el) {

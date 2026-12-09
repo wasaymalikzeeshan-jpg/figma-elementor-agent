@@ -139,6 +139,7 @@ class FigmaImportRequest(BaseModel):
     figma_token: str = Field(..., max_length=200)
     title: str | None = Field(None, max_length=120)
     elementor_version: str = Field("3.28.0", pattern=VERSION_RE)
+    animations: bool = True   # scrolling ticker, count-up numbers, typing headline (phone menu is always added)
 
 
 @app.post("/figma/import", dependencies=[Depends(require_key)])
@@ -146,7 +147,7 @@ def figma_import(body: FigmaImportRequest, request: Request):
     """Read a Figma file with the user's token, convert it and create a preview. The token is not stored."""
     try:
         key, node = parse_figma_url(body.figma_url)
-        result = FigmaImporter(make_figma_client(body.figma_token), key).run(node)
+        result = FigmaImporter(make_figma_client(body.figma_token), key, animate=body.animations).run(node)
     except FigmaError as e: raise HTTPException(400, str(e))
     title = body.title or result.title
     try: info = request.app.state.store.create(result.ir, profile=_profile(body.elementor_version), title=title,

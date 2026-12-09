@@ -7,6 +7,9 @@ from __future__ import annotations
 import html, math, re
 from html.parser import HTMLParser
 
+from ..design_ir.schema import Embed
+from ..elementor import embeds
+
 BREAKPOINTS = [("", None), ("tablet", 1024), ("mobile", 767)]
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
 _FONT = re.compile(r"^[A-Za-z0-9 _\-]{1,64}$")
@@ -87,7 +90,11 @@ class _Sanitizer(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag not in _TAGS: return
         if tag == "span":
-            st = _safe_style(dict(attrs).get("style") or "")
+            a = dict(attrs); st = _safe_style(a.get("style") or "")
+            if a.get("class") == "f2e-type":   # the converter's typing phrase: only a checked letter count passes
+                n = re.search(r"--n:(\d{1,3})(;|$)", a.get("style") or "")
+                st = ";".join(x for x in (st, f"--n:{n.group(1)}" if n else "") if x)
+                self.out.append(f'<span class="f2e-type" style="{st}">'); self.open.append(tag); return
             self.out.append(f'<span style="{st}">' if st else "<span>"); self.open.append(tag); return
         if tag == "a":
             href = _safe_href(dict(attrs).get("href") or "", self.internal)
@@ -274,6 +281,26 @@ class PreviewRenderer:
                                              "flex:0 0 auto" if s.get("_flex_size") == "none" else ""] if x]
                        + ([f"margin:{mg}"] if mg else []))
             return f'<img class="{cls}" src="{html.escape(src, quote=True)}" alt="">'
+        if wt == "html":
+            # only the converter's own blocks, rebuilt from their checked description (the raw HTML is not trusted)
+            try: emb = Embed.model_validate(s.get("_f2e_embed"))
+            except (ValueError, TypeError):
+                self.issues.append(f"{e.get('id')}: HTML widget not shown in preview"); return ""
+            srcs = s.get("_f2e_src") if isinstance(s.get("_f2e_src"), dict) else {}
+            d = ["width:100%", "flex:0 0 auto"] if emb.kind == "marquee" else []
+            if emb.kind == "style": d = ["display:none"]
+            self._rule("", cls, d)
+            return f'<div class="{cls}">{embeds.render(emb, lambda aid: self._asset_src(str(srcs.get(aid, ""))))}</div>'
+        if wt == "counter":
+            t = {k.replace("typography_number_", "typography_", 1): v for k, v in s.items() if k.startswith("typography_number_")}
+            self._responsive_typo(cls, t)
+            d = self._typo(t) + ["display:flex"]
+            if _HEX.match(str(s.get("number_color", ""))): d.append(f"color:{s['number_color']}")
+            d.append({"center": "justify-content:center", "end": "justify-content:flex-end"}.get(s.get("number_position"), "justify-content:flex-start"))
+            self._rule("", cls, d)
+            num = _n(s.get("ending_number")); num = "" if num is None else f"{num:g}"
+            parts = [html.escape(str(s.get("prefix", ""))[:4]), num, html.escape(str(s.get("suffix", ""))[:4])]
+            return f'<div class="{cls} e-counter">{"".join(f"<span>{p}</span>" for p in parts)}</div>'
         self.issues.append(f"{e.get('id')}: widget {wt!r} not renderable in preview")
         return ""
 

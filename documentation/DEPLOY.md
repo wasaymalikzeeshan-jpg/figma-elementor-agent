@@ -66,6 +66,19 @@ You should see the **Figma → Elementor Agent** dashboard with a green "Server 
 5. Switch between Desktop / Tablet / Mobile, open pages, read the notes, and click
    **Download Elementor ZIP** when you're happy.
 
+## Part 5: Put the page into WordPress
+
+You need a WordPress site with the free **Elementor** plugin (Plugins → Add New → search "Elementor" →
+Install → Activate).
+
+1. Unzip the Elementor ZIP on your computer.
+2. WordPress dashboard → **Templates → Saved Templates → Import Templates** → choose the file in the
+   `templates` folder. Elementor copies the images into your Media Library by itself; do this soon after
+   downloading, because a sleeping free server forgets its files.
+3. **Pages → Add New** → **Edit with Elementor** → folder icon → **My Templates** → **Insert** → **Publish**.
+
+If an image shows as a grey placeholder, convert again, download a fresh ZIP and import again.
+
 The first visit after a quiet period can take up to about a minute, because free Render servers go to
 sleep when unused and have to wake up.
 

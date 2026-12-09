@@ -69,6 +69,16 @@ def _one_line(d: dict) -> bool:
     return d.get("type") == "text" and bool((d.get("text") or {}).get("auto_width"))
 
 
+def _beside(a: dict, b: dict) -> bool:
+    """b sits to the right of a on the same line (mostly overlapping vertically), and the pair fits a phone."""
+    ov = min(a["y"] + a["height"], b["y"] + b["height"]) - max(a["y"], b["y"])
+    return (b["x"] >= a["x"] + a["width"] - 1 and ov >= 0.5 * min(a["height"], b["height"])
+            and b["x"] + b["width"] - a["x"] <= 340 and a["height"] <= 160 and b["height"] <= 160)
+
+
+STAT = re.compile(r"([$€£]?)(\d{1,6}(?:\.\d{1,3})?)([%+MKBXx]{0,3})")
+
+
 def _case(t: str, case) -> str:
     if case == "UPPER": return t.upper()
     if case == "LOWER": return t.lower()
@@ -92,8 +102,11 @@ class ImportResult:
 
 
 class FigmaImporter:
-    def __init__(self, client: FigmaClient, file_key: str, *, max_nodes: int = 3000, max_pages: int = 30, max_renders: int = 200):
+    def __init__(self, client: FigmaClient, file_key: str, *, max_nodes: int = 3000, max_pages: int = 30, max_renders: int = 200,
+                 animate: bool = True):
         self.c, self.key = client, file_key
+        self.animate = animate                     # live-site motion: scrolling ticker, count-up numbers, typing headline
+        self._tickers: dict[str, int] = {}
         self.max_nodes, self.max_pages, self.max_renders = max_nodes, max_pages, max_renders
         self.nodes: list[dict] = []; self.warnings: list[dict] = []
         self.page_ids: dict[str, str] = {}        # figma frame id -> IR page id
@@ -353,11 +366,14 @@ class FigmaImporter:
         kids = [d for d in self.nodes if d.get("parent_id") == cid]
         W = max(box["width"], 1.0); pct = lambda v: round(v / W * 100, 3)
         if direction == "column":
-            prev = box["y"]
+            prev = box["y"]; pd = None
             for d in kids:
                 b = d["box"]; mt = b["y"] - prev; ml = b["x"] - box["x"]
                 d["place"] = {"mt": pct(mt), "ml": pct(ml), "w": pct(b["width"]), "mobile_mt": round(min(max(mt, 0), 32), 1)}
-                prev = b["y"] + b["height"]
+                if pd is not None and _beside(pd["box"], b) and d["type"] != "embed":
+                    # e.g. an icon with its label next to it: stays side by side on phones when the pair fits
+                    p0 = pd["box"]; d["place"].update(mobile_ml=round(b["x"] - p0["x"], 1), mobile_mt=round(b["y"] - p0["y"] - p0["height"], 1))
+                prev = b["y"] + b["height"]; pd = d
             bottom = max(0.0, box["y"] + box["height"] - prev)
         else:
             prev = box["x"]; low = box["y"]
@@ -379,6 +395,79 @@ class FigmaImporter:
         if _image_ref(k) and not k.get("children"): return True
         if k.get("type") in SHAPES: return True
         return k.get("type") in CONTAINERS and not k.get("_virtual") and not k.get("_stack") and self._all_shapes(k)
+
+    def _marquee(self, row: list[dict], rid: str, rb: dict, parent: str, start: int) -> bool:
+        """A ticker strip (runs past the page edges in Figma) becomes one endlessly scrolling line, like live sites
+        do; consecutive strips scroll in opposite directions."""
+        made = self.nodes[start:]; by_fig = {d.get("figma_id"): d for d in made}
+        items = []
+        for k in sorted(row, key=lambda k: _box(k)["x"]):
+            b = _box(k)
+            if k.get("type") == "TEXT":
+                st = k.get("style") or {}
+                fill = next((_hex(f.get("color"), f.get("opacity", 1)) for f in _fills(k) if f.get("type") == "SOLID"), None)
+                stroke = next((_hex(f.get("color"), f.get("opacity", 1)) for f in k.get("strokes") or [] if f.get("type") == "SOLID"), None)
+                items.append({"text": _case(str(k.get("characters") or ""), st.get("textCase")).strip()[:120],
+                              "color": (fill or stroke or "#000000")[:7], "stroke": not fill and bool(stroke), "w": b["width"], "h": b["height"]})
+            elif (d := by_fig.get(k["id"])) and d.get("asset_ref"):
+                items.append({"asset_ref": d["asset_ref"], "w": b["width"], "h": b["height"]})
+        texts = [k for k in row if k.get("type") == "TEXT"]
+        if not texts or not items: return False
+        st = texts[0].get("style") or {}
+        boxes = sorted((_box(k) for k in row), key=lambda b: b["x"])
+        gaps = [max(0.0, b2["x"] - (b1["x"] + b1["width"])) for b1, b2 in zip(boxes, boxes[1:])]
+        gap = sum(gaps) / len(gaps) if gaps else 40.0
+        n = self._tickers.get(parent, 0); self._tickers[parent] = n + 1
+        total = sum(b["width"] for b in boxes) + gap * len(boxes)
+        del self.nodes[start:]
+        clip = self.clip or rb
+        box = dict(rb, x=clip["x"], width=clip["width"])   # the strip runs across the whole page
+        next(d for d in reversed(self.nodes) if d["id"] == rid)["box"] = box
+        self._add({"id": rid + ":mq", "figma_id": row[0]["id"] + ":mq", "parent_id": rid, "type": "embed", "name": "Scrolling ticker",
+                   "box": box, "embed": {"kind": "marquee", "items": items, "font_family": _font(st.get("fontFamily")),
+                                         "font_size": float(st.get("fontSize") or 40), "font_weight": int(st.get("fontWeight") or 700),
+                                         "gap": round(gap, 1), "duration": round(min(120.0, max(20.0, total / 56)), 1),
+                                         "reverse": n % 2 == 1, "frame_w": (self.clip or rb)["width"],
+                                         "line_h": round(min(2.0, max(0.5, rb["height"] / float(st.get("fontSize") or 40))), 3)}})
+        self._place(rid, box, "row")
+        self._warn(rid, "animation_added", "Ticker strip turned into an endlessly scrolling line (switch animations off to keep it static).")
+        return True
+
+    def _menu(self, row: list[dict], rid: str, rb: dict, added: list[dict]):
+        """Header menu text ('About Us      Services      Case Study') -> a hamburger menu shown on phones."""
+        nav = next((d for d in added if d["type"] == "text" and d.get("parent_id") == rid
+                    and len([x for x in re.split(r" {2,}|\t", d["text"]["content"].strip()) if x]) >= 2), None)
+        if nav is None: return
+        labels = [x.strip() for x in re.split(r" {2,}|\t", nav["text"]["content"].strip()) if x.strip()][:8]
+        links = [{"label": l[:60], "href": "/" + (re.sub(r"[^a-z0-9]+", "-", l.lower()).strip("-") or "page") + "/"} for l in labels]
+        for d in added:
+            c = d["text"]["content"].strip() if d["type"] == "text" else ""
+            if c and re.fullmatch(r"\+?[\d\s().\-\u00a0]{7,20}", c):
+                links.append({"label": c.replace("\u00a0", " ")[:60], "href": "tel:" + re.sub(r"[^\d+]", "", c)})
+        t = nav["text"]
+        self._add({"id": rid + ":menu", "figma_id": nav["figma_id"] + ":menu", "parent_id": rid, "type": "embed", "name": "Phone menu",
+                   "box": {"x": rb["x"] + rb["width"] - 44, "y": rb["y"], "width": 44, "height": 44},
+                   "embed": {"kind": "menu", "links": links, "color": (t.get("color") or "#ffffff")[:7],
+                             "font_family": t["font_family"], "font_size": 18, "font_weight": max(400, t["font_weight"])}})
+        added.append(self.nodes[-1])
+        self._warn(rid, "menu_added", f"Phone hamburger menu added with {', '.join(labels)}; its links point to pages with those "
+                                      "names (e.g. /about-us/) - create them or change the links in the HTML widget.")
+
+    def _typing(self, fr: dict, start: int, body: str):
+        """Main headline (big text near the top): its last two words type themselves out on a loop, like the typing
+        headlines of live sites. CSS only, so the headline stays an ordinary editable Elementor heading."""
+        top = _box(fr)["y"]
+        hero = [d for d in self.nodes[start:] if d["type"] == "text" and d["text"]["font_size"] >= 60
+                and d["box"]["y"] - top < 1300 and len(d["text"]["content"].split()) >= 6]
+        if not hero: return
+        d = min(hero, key=lambda d: d["box"]["y"])
+        words = d["text"]["content"].rstrip().split()
+        phrase = " ".join(words[-2:])
+        if not d["text"]["content"].rstrip().endswith(phrase) or len(phrase) > 80: return
+        d["text"]["typing"] = phrase
+        self._add({"id": body + ":styles", "figma_id": fr["id"] + ":styles", "parent_id": body, "type": "embed",
+                   "name": "Animation styles", "box": {"x": 0, "y": 0, "width": 0, "height": 0}, "embed": {"kind": "style"}})
+        self._warn(d["id"], "animation_added", f"Typing animation added to \"{phrase}\" in the main headline.")
 
     def _has_text(self, k: dict) -> bool:
         return k.get("type") == "TEXT" or any(self._has_text(c) for c in k.get("children") or [])
@@ -430,6 +519,8 @@ class FigmaImporter:
         texts = [k for k in row if k.get("type") == "TEXT"]
         if self.clip and texts and (rb["x"] < self.clip["x"] - 1 or rb["x"] + rb["width"] > self.clip["x"] + self.clip["width"] + 1):
             return "ticker"   # runs past the page edges on purpose (clipped by the frame): a marquee / ticker strip
+        if len(row) == 2 and self._imagelike(row[0]) and row[1].get("type") == "TEXT" and _beside(_box(row[0]), _box(row[1])):
+            return "iconlabel"   # small picture + its label (e.g. a step icon and "STEP 1"): stays side by side on phones
         if self.clip and rb["y"] - self.clip["y"] < 200 and texts and any(self._imagelike(k) for k in row) and len(row) >= 3:
             return "header"
         if len(row) >= 2 and all(self._imagelike(k) or (k.get("_stack") and all(self._imagelike(c) for c in k.get("children") or [])) for k in row):
@@ -491,6 +582,9 @@ class FigmaImporter:
         elif kind == "ticker":  # scrolling-ticker look: stays one clipped line on phones (like a marquee)
             mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 0, 0, 0], gap=24, wrap=False,
                                                                                main_align="center", cross_align="center")}]
+        elif kind == "iconlabel":
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, direction="row", wrap=False, gap=0,
+                                                                               padding=[0, 0, 0, 0], main_align="start", cross_align="start")}]
         elif kind == "stats" and mobile:  # numbers + captions stacked on phones: centred
             mobile[0]["layout"].update(cross_align="center")
         if not self._add({"id": rid, "figma_id": row[0]["id"] + ":row", "parent_id": parent, "type": "container",
@@ -498,9 +592,16 @@ class FigmaImporter:
             return
         start = len(self.nodes)
         for k in row: self._child(k, rid)
+        if kind == "ticker" and self.animate and self._marquee(row, rid, rb, parent, start):
+            return
         added = self.nodes[start:]
+        if kind == "header": self._menu(row, rid, rb, added)
         self._place(rid, rb, "row")
         if kind != "ticker": self._backdrops(row, rid, parent, added)   # a ticker's stars are not artwork columns
+        if kind == "iconlabel":
+            a, b = (d for d in added if d.get("parent_id") == rid)
+            a["place"]["mobile_mt"] = round(a["box"]["y"] - rb["y"], 1)
+            b["place"].update(mobile_mt=round(b["box"]["y"] - rb["y"], 1), mobile_ml=round(b["box"]["x"] - a["box"]["x"] - a["box"]["width"], 1))
         if kind == "images":
             total = sum(_box(k)["width"] for k in row) + 12 * (len(row) - 1)
             scale = min(1.0, 358 / total) if total else 1.0
@@ -520,6 +621,8 @@ class FigmaImporter:
         if kind == "header":
             for d in added:
                 if d.get("parent_id") == rid and d["type"] == "text": d["hide_on"] = ["mobile"]
+                if d.get("parent_id") == rid and d["type"] == "image" and d["box"]["width"] <= 60 and any(x["type"] == "embed" for x in added):
+                    d["hide_on"] = ["mobile"]   # e.g. the phone icon: the number moves into the phone menu
                 if d.get("parent_id") == rid and d["type"] == "image" and d["box"]["width"] > 160:
                     s_ = 160 / d["box"]["width"]
                     d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(d["box"], width=160, height=round(d["box"]["height"] * s_, 1))}]
@@ -554,6 +657,11 @@ class FigmaImporter:
                 "color": color, "align": TEXT_ALIGN.get(st.get("textAlignHorizontal"), "left"),
                 "auto_width": st.get("textAutoResize") == "WIDTH_AND_HEIGHT", "box_pad": [round(pad[0], 1), round(pad[1], 1)]}
         text["runs"] = self._runs(n, len(content))
+        m = STAT.fullmatch(content.strip())
+        if self.animate and m and text["font_size"] >= 40 and len(text["runs"]) <= 1:
+            num = m.group(2)
+            text["counter"] = {"prefix": m.group(1), "value": float(num), "suffix": m.group(3),
+                               "decimals": len(num.split(".")[1]) if "." in num else 0}
         lt = n.get("lineTypes") or []
         if any(t in ("UNORDERED", "ORDERED") for t in lt):
             text["list_lines"] = [t in ("UNORDERED", "ORDERED") for t in lt]
@@ -689,7 +797,9 @@ class FigmaImporter:
             pid = self.page_ids[fr["id"]]; names.append(fr.get("name") or pid)
             self.clip = _box(fr) if fr.get("clipsContent", True) is not False else None
             self._add({"id": pid, "figma_id": fr["id"], "type": "page", "name": fr.get("name") or pid, "box": _box(fr)})
+            start = len(self.nodes)
             self._container(fr, pid, ir_type="section", ir_id="body-" + _safe(fr["id"]))
+            if self.animate: self._typing(fr, start, "body-" + _safe(fr["id"]))
         assets, data = self._fetch_assets()
         refs = self._references([fr["id"] for fr in frames])
         try:

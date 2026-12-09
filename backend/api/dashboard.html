@@ -79,6 +79,7 @@ summary{cursor:pointer;font-weight:600}
       <p class="hint">Figma → Settings → Security → Personal access tokens. Give it “File content: Read-only”. It is sent to your server for this import only and never saved there.</p>
       <label for="ftitle">Preview title (optional)</label>
       <input id="ftitle" type="text" maxlength="120">
+      <label class="check"><input id="anim" type="checkbox" checked> Add live-site animations (scrolling ticker, counting numbers, typing headline)</label>
       <label class="check"><input id="remember" type="checkbox"> Remember key and token in this browser</label>
       <button class="primary" id="go">Convert to website</button>
       <div class="msg" id="msg"></div>
@@ -187,7 +188,7 @@ summary{cursor:pointer;font-weight:600}
     busy(true, "Reading your Figma file…");
     show("info","Reading the design and building the website. Large files can take up to a minute.");
     try {
-      const body = {figma_url:url, figma_token:token};
+      const body = {figma_url:url, figma_token:token, animations:$("anim").checked};
       if ($("ftitle").value.trim()) body.title = $("ftitle").value.trim();
       const res = await call("/figma/import", body);
       clear(); showResult(res, res.title); remember(res, res.title);

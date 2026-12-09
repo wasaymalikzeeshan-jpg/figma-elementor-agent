@@ -14,6 +14,7 @@ class ImportFidelity(str, Enum):
 class NodeType(str, Enum):
     PAGE = "page"; SECTION = "section"; CONTAINER = "container"; TEXT = "text"
     IMAGE = "image"; BUTTON = "button"; ICON = "icon"; COMPONENT = "component"; INSTANCE = "instance"
+    EMBED = "embed"   # small self-contained HTML block made by the converter (phone menu, scrolling ticker)
 
 
 class Box(BaseModel):
@@ -31,6 +32,47 @@ class Layout(BaseModel):
     grid_columns: Optional[int] = Field(None, ge=1)
     wrap: bool = False
     padding_unit: Literal["px", "%"] = "px"   # % = relative to the container width (scales with the screen)
+
+
+HEX6 = r"^#[0-9a-fA-F]{6}$"
+
+
+class Counter(BaseModel):
+    """A statistic that counts up from 0 (Elementor's free Counter widget), e.g. $125M+ -> prefix $, 125, suffix M+."""
+    prefix: str = Field("", max_length=4)
+    value: float = Field(ge=0, le=1e12)
+    suffix: str = Field("", max_length=4)
+    decimals: int = Field(0, ge=0, le=3)
+
+
+class EmbedLink(BaseModel):
+    label: str = Field(min_length=1, max_length=60)
+    href: str = Field(max_length=200)
+
+
+class MarqueeItem(BaseModel):
+    text: Optional[str] = Field(None, max_length=120)
+    asset_ref: Optional[str] = None
+    color: str = Field("#000000", pattern=HEX6)
+    stroke: bool = False        # outlined letters (Figma stroke, no fill)
+    w: float = Field(0, ge=0); h: float = Field(0, ge=0)
+
+
+class Embed(BaseModel):
+    """menu: hamburger menu for phones. marquee: endless scrolling ticker line. style: shared CSS (typing effect)."""
+    kind: Literal["menu", "marquee", "style"]
+    links: list[EmbedLink] = []
+    color: str = Field("#ffffff", pattern=HEX6)
+    panel: str = Field("#111111", pattern=HEX6)
+    font_family: str = Field("", max_length=60)
+    font_size: float = Field(20, gt=0, le=400)
+    font_weight: int = Field(500, ge=100, le=900)
+    items: list[MarqueeItem] = []
+    gap: float = Field(40, ge=0, le=400)
+    duration: float = Field(40, ge=5, le=300)   # seconds per loop
+    reverse: bool = False
+    frame_w: float = Field(1920, gt=0)
+    line_h: float = Field(1.0, ge=0.5, le=2)   # line height as a multiple of the font size (Figma row height)
 
 
 class MobileBackdrop(BaseModel):
@@ -72,6 +114,8 @@ class Text(BaseModel):
     color: Optional[str] = None
     align: Literal["left", "center", "right", "justify"] = "left"
     one_line: bool = False    # ticker/marquee row: never wraps, its row is clipped at the screen edge instead
+    counter: Optional[Counter] = None   # statistic that counts up (animations on)
+    typing: Optional[str] = Field(None, max_length=80)   # end of the text that types itself out, looping
     auto_width: bool = False  # Figma "auto width": one line that grows; don't force a width on it
     align_mobile: Optional[Literal["left", "center", "right", "justify"]] = None
     runs: list[TextRun] = []          # words with their own colour/weight/size
@@ -99,6 +143,7 @@ class Place(BaseModel):
     ml: float = 0        # margin-left, % of parent width
     w: float = Field(0, ge=0)   # width, % of parent width
     mobile_mt: float = 0  # margin-top on phones, px
+    mobile_ml: Optional[float] = None   # phones: px to the right of the column's left, for a layer kept beside the previous one
 
 
 class Node(BaseModel):
@@ -119,6 +164,7 @@ class Node(BaseModel):
     hide_on: list[Literal["tablet", "mobile"]] = []
     place: Optional[Place] = None
     mobile_backdrop: Optional["MobileBackdrop"] = None
+    embed: Optional[Embed] = None
     confidence: float = Field(1.0, ge=0, le=1)
     warnings: list[Warning_] = []
     source: dict[str, Any] = Field(default_factory=dict, description="raw Figma node kept for traceability")

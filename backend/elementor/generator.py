@@ -4,9 +4,10 @@ Both the preview renderer and the export package consume the output of this modu
 Native widgets only; anything uncertain becomes an explicit warning.
 """
 from __future__ import annotations
-import hashlib, html, re
+import base64, hashlib, html, re
 from dataclasses import dataclass, field
 from backend.design_ir.schema import DesignIR, Layout, Node, NodeType
+from . import embeds
 from .profiles import ElementorProfile
 
 ASSET_BASE = "https://f2e-assets.example.invalid/"
@@ -110,11 +111,13 @@ def _slug(name: str, taken: set[str]) -> str:
 
 
 class ElementorGenerator:
-    def __init__(self, profile: ElementorProfile, asset_urls: dict[str, str] | None = None):
+    def __init__(self, profile: ElementorProfile, asset_urls: dict[str, str] | None = None,
+                 asset_data: dict[str, bytes] | None = None):
         if not profile.flex_containers:
             raise UnsupportedProfile(f"Elementor {profile.version} lacks Flexbox Containers (need >= 3.16)")
         self.p = profile
         self.asset_urls = asset_urls or {}
+        self.asset_data = asset_data or {}
         self.warnings: list[dict] = []
         self.id_map: dict[str, str] = {}
         self.page_by_ir: dict[str, Page] = {}
@@ -149,12 +152,50 @@ class ElementorGenerator:
     def _node(self, ir: DesignIR, n: Node) -> dict:
         eid = _eid(n.id); self.id_map[eid] = n.id; self._current = n; self._ir = ir
         t = n.type
+        if t == NodeType.EMBED: return self._embed(n, eid)
+        if t == NodeType.TEXT and n.text and n.text.counter: return self._counter(n, eid)
         if t == NodeType.TEXT: return self._text(n, eid)
         if t == NodeType.BUTTON: return self._button(n, eid)
         if t in (NodeType.IMAGE, NodeType.ICON):
             if t == NodeType.ICON: self._warn(n, "icon_as_image", "Icon mapped to image widget; SVG asset required")
             return self._image(n, eid)
         return self._container(ir, n, eid)
+
+    def _embed(self, n: Node, eid: str) -> dict:
+        """Converter-made HTML block (free HTML widget). Images inside are embedded (data URI) when small, because
+        Elementor's importer only copies images of real image fields into the Media Library."""
+        e = n.embed; assert e
+        def src(aid: str) -> str:
+            data = self.asset_data.get(aid)
+            if data and len(data) <= 60_000:
+                kind = "png" if data[:4] == b"\x89PNG" else "jpeg"
+                return f"data:image/{kind};base64," + base64.b64encode(data).decode()
+            return self.asset_urls.get(aid, "")
+        s = {"html": embeds.render(e, src), "_f2e_embed": e.model_dump(mode="json"),
+             "_f2e_src": {it.asset_ref: self.asset_urls.get(it.asset_ref, "") for it in e.items if it.asset_ref}}
+        if e.kind == "menu": s.update(hide_desktop="hidden-desktop", hide_tablet="hidden-tablet")
+        if e.kind == "style": s.update(hide_desktop="hidden-desktop", hide_tablet="hidden-tablet", hide_mobile="hidden-mobile")
+        w = self._widget(eid, "html", s)
+        if e.kind == "menu":   # phones: just the button, at the end of the header row
+            w["settings"].update(_element_custom_width_mobile=_dim(44), _flex_size_mobile="none",
+                                 _margin_mobile={"unit": "px", "top": "0", "right": "0", "bottom": "0", "left": "0", "isLinked": False})
+            w["settings"].setdefault("_element_width", "initial")
+        if e.kind == "marquee":   # spans the whole row; never squeezed
+            w["settings"].update(_element_width="initial", _element_custom_width=_dim(100, "%"), _flex_size="none")
+            w["settings"].pop("_element_custom_width_mobile", None)
+        return w
+
+    def _counter(self, n: Node, eid: str) -> dict:
+        """Statistic -> Elementor's free Counter widget: counts up from 0 over 2 s when scrolled into view."""
+        tx = n.text; c = tx.counter; assert tx and c
+        typo = self._typo(tx)
+        s = {k.replace("typography_", "typography_number_", 1): v for k, v in typo.items() if k.startswith("typography_")}
+        center = (tx.align_mobile or tx.align) == "center"
+        s.update(starting_number=0, ending_number=round(c.value, c.decimals) if c.decimals else int(c.value), prefix=c.prefix,
+                 suffix=c.suffix, duration=2000, thousand_separator="", title="",
+                 number_position="center" if center else {"right": "end"}.get(tx.align, "start"))
+        if tx.color: s["number_color"] = tx.color[:7]
+        return self._widget(eid, "counter", s)
 
     def _typo(self, tx) -> dict:
         s = {"typography_typography": "custom", "typography_font_family": tx.font_family,
@@ -214,6 +255,10 @@ class ElementorGenerator:
                 s.update(title_color="#00000000", text_stroke_text_stroke_type="yes",
                          text_stroke_text_stroke=_dim(tx.stroke_width or 1), text_stroke_stroke_color=tx.stroke_color)
             title = _rich_html(tx, False)
+            if tx.typing and "\n" not in tx.content and tx.content.rstrip().endswith(tx.typing):
+                i = len(tx.content.rstrip()) - len(tx.typing)   # the phrase types itself out (CSS in the page's style block)
+                title = (_span_html(tx, 0, i) + f'<span class="f2e-type" style="--n:{len(tx.typing)}">'
+                         + _span_html(tx, i, len(tx.content.rstrip())) + "</span>")
             if tx.one_line: title = _nbsp_text(title)   # Elementor caps widget width; this way it cannot break, it runs off-screen
             return self._widget(eid, "heading", {"title": title, "header_size": "h2", **s})
         if tx.color: s["text_color"] = tx.color
@@ -263,7 +308,8 @@ class ElementorGenerator:
             if not one_line_row: s.setdefault("_flex_size_mobile", "shrink")
         mk = "margin" if container else "_margin"
         s[mk] = {"unit": "%", "top": str(p.mt), "right": "0", "bottom": "0", "left": str(p.ml), "isLinked": False}
-        s[mk + "_mobile"] = {"unit": "px", "top": str(p.mobile_mt), "right": "0", "bottom": "0", "left": "0", "isLinked": False}
+        s[mk + "_mobile"] = {"unit": "px", "top": str(p.mobile_mt), "right": "0", "bottom": "0",
+                             "left": f"{p.mobile_ml or 0:g}", "isLinked": False}
         auto = n.text is not None and n.text.auto_width and n.type != NodeType.BUTTON
         if auto and p.w > 0:   # one-line text: its Figma width + 3% so it never wraps on desktop
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(round(p.w * 1.03, 3), "%")
@@ -275,6 +321,9 @@ class ElementorGenerator:
             if n.type == NodeType.IMAGE: s["_element_custom_width_mobile"] = _dim(n.box.width)
             else: s["_element_custom_width_mobile"] = _dim(100, "%")
         if n.text is not None and n.text.one_line: s.pop("_element_custom_width_mobile", None)   # sized by its one line
+        if p.mobile_ml is not None:   # kept beside the previous layer on phones: its own Figma width, not full width
+            if container: s["width_mobile"] = _dim(n.box.width)
+            else: s["_element_custom_width_mobile"] = _dim(round(n.box.width * (1.03 if auto else 1), 1))
 
     def _widget(self, eid, wtype, settings) -> dict:
         n = getattr(self, "_current", None)
