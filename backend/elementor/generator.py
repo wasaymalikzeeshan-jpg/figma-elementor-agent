@@ -104,8 +104,8 @@ _UL_STYLE = "margin:0;padding-left:1.5em"
 def _rich_html(tx, block: bool) -> str:
     """block=True: text-editor HTML with <p> and bullet lists; False: inline HTML for a heading."""
     lines, pos = [], 0
-    for ln in tx.content.split("\n"):
-        lines.append((pos, pos + len(ln))); pos += len(ln) + 1
+    for ln in tx.content.split("\n"):   # a line ends at its last visible character (Figma ignores trailing spaces)
+        lines.append((pos, pos + len(ln.rstrip(" \u00a0")))); pos += len(ln) + 1
     bullets = list(tx.list_lines) + [False] * (len(lines) - len(tx.list_lines))
     if not block:
         return "<br>".join(("• " if bullets[k] else "") + _span_html(tx, a, b) for k, (a, b) in enumerate(lines))
@@ -245,6 +245,10 @@ class ElementorGenerator:
             for bp, f in (("tablet", max(28, round(tx.font_size * 0.75))), ("mobile", mob)):
                 s[f"typography_font_size_{bp}"] = _dim(f)
                 if tx.line_height: s[f"typography_line_height_{bp}"] = _dim(_small_lh(tx, f))
+        elif tx.font_size > 18:   # body text: a touch smaller on phones/tablets (25px -> 18px on phones)
+            for bp, f in (("tablet", max(16, round(tx.font_size * 0.86))), ("mobile", max(16, round(tx.font_size * 0.72)))):
+                s[f"typography_font_size_{bp}"] = _dim(f)
+                if tx.line_height: s[f"typography_line_height_{bp}"] = _dim(_small_lh(tx, f))
         if tx.letter_spacing is not None: s["typography_letter_spacing"] = _dim(tx.letter_spacing)
         self._fluid(tx, s)
         return s
@@ -314,6 +318,10 @@ class ElementorGenerator:
         s: dict = {"text": _html_text(label)}
         if n.text:
             s.update(self._typo(n.text))
+            for bp, cap in (("tablet", 18), ("mobile", 16)):   # compact button labels on tablets/phones
+                cur = (s.get(f"typography_font_size_{bp}") or {}).get("size") or n.text.font_size
+                if isinstance(cur, (int, float)) and cur > cap:
+                    s[f"typography_font_size_{bp}"] = _dim(cap); s.pop(f"typography_line_height_{bp}", None)
             if n.text.color: s["button_text_color"] = n.text.color
         fill = next((f for f in n.style.fills if f.kind == "solid" and f.color), None)
         if fill: s["background_color"] = fill.color
@@ -330,6 +338,11 @@ class ElementorGenerator:
             if o.box: st[f"width_{o.breakpoint}"] = _dim(o.box.width)
         if n.box.height > 500 and "width_mobile" not in st: st["width_mobile"] = _dim(max(120, round(n.box.width * 0.5)))   # tall illustrations: smaller on phones
         return self._widget(eid, "image", st)
+
+    def _is_page_body(self, n: Node) -> bool:
+        """The page's own outer container (keeps 16px sides on phones)."""
+        up = self._by_id(self._ir).get(n.parent_id) if n.parent_id else None
+        return up is None or up.type == NodeType.PAGE
 
     def _place(self, s: dict, n: Node, container: bool):
         """Exact Figma offset/width (as % of the parent width); on phones small px margins and full width."""
@@ -353,12 +366,24 @@ class ElementorGenerator:
             if not n.text.one_line: s["_element_custom_width_mobile"] = _dim(100, "%")
         if container:
             s["width"] = _dim(p.w, "%"); s.setdefault("width_mobile", _dim(100, "%"))
+            if par is not None and par.slider: s["_flex_size"] = "none"; s["_flex_size_mobile"] = "shrink"   # slides keep their width
         elif not auto and p.w > 0:
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(p.w, "%")
             if n.type == NodeType.IMAGE: s["_element_custom_width_mobile"] = _dim(n.box.width)
             else: s["_element_custom_width_mobile"] = _dim(100, "%")
         if n.text is not None and n.text.one_line: s.pop("_element_custom_width_mobile", None)   # sized by its one line
-        if p.mobile_ml is not None:   # kept beside the previous layer on phones: its own Figma width, not full width
+        if p.mobile_keep:   # part of an overlapping card-sized group: same % placement on phones, scales with the screen
+            s[mk + "_mobile"] = dict(s[mk], isLinked=False)
+            if container: s["width_mobile"] = _dim(p.w, "%")
+            else:
+                s["_element_width"] = "initial"; s["_element_custom_width"] = s.get("_element_custom_width") or _dim(p.w, "%")
+                s["_element_custom_width_mobile"] = _dim(round(p.w * (1.03 if auto else 1), 3), "%")
+        elif container and par is not None and par.type == NodeType.SECTION and n.box.width >= 0.9 * par.box.width and n.style.fills \
+                and self._is_page_body(par):
+            # a full-width section with a background: runs to the screen edges on phones (the page keeps 16px sides)
+            s[mk + "_mobile"].update(left="-16", right="-16")
+            s["width_mobile"] = {"unit": "custom", "size": "calc(100% + 32px)", "sizes": []}
+        elif p.mobile_ml is not None:   # kept beside the previous layer on phones: its own Figma width, not full width
             if container: s["width_mobile"] = _dim(n.box.width)
             else: s["_element_custom_width_mobile"] = _dim(round(n.box.width * (1.03 if auto else 1), 1))
 
@@ -372,11 +397,13 @@ class ElementorGenerator:
                 # tablets/phones: natural proportions (a blank value would inherit the desktop height and squeeze it)
                 auto = {"unit": "custom", "size": "auto", "sizes": []}
                 settings["height_tablet"] = dict(auto); settings["height_mobile"] = dict(auto)
+                settings["_css_classes"] = "f2e-img"   # no text line box around small pictures (page styles block)
             if n.align_mobile: settings["_flex_align_self_mobile"] = {"start": "flex-start", "end": "flex-end"}[n.align_mobile]
             if wtype == "image" and n.place is not None:
                 settings["width"] = _dim(100, "%")   # image fills its (exactly sized) widget box
                 for o in n.responsive:
                     if o.box: settings["_element_custom_width_" + o.breakpoint] = _dim(o.box.width)
+            if n.mobile_share: settings["_element_custom_width_mobile"] = _dim(n.mobile_share, "%")
             if wtype == "button" and n.place is not None:   # Figma button box: full widget width, height via padding
                 fs = n.text.font_size if n.text else 16
                 v = max(0.0, round((n.box.height - fs * 1.2) / 2, 1))
@@ -412,6 +439,10 @@ class ElementorGenerator:
             if o.box: s["width_" + o.breakpoint] = _dim(o.box.width)
             if o.inferred: self._warn(n, "inferred_responsive", f"{o.breakpoint} layout was inferred, not taken from Figma")
         if L.mode == "flex": s.setdefault("flex_wrap_mobile", s.get("flex_wrap", "nowrap"))
+        if n.mobile_share: s["width_mobile"] = _dim(n.mobile_share, "%")
+        if n.max_w: s["width_mobile"] = {"unit": "custom", "size": f"min(100%, {n.max_w:g}px)", "sizes": []}
+        if n.slider:   # the cards past the page edge are reached by scrolling the row (swipe / trackpad), card by card
+            s["overflow"] = "auto"; s["css_classes"] = "f2e-slider"
         if n.confidence < 0.7: self._warn(n, "low_confidence", f"confidence={n.confidence}")
         fill = next((f for f in n.style.fills if f.kind == "solid" and f.color), None)
         if fill: s["background_background"] = "classic"; s["background_color"] = fill.color
@@ -456,7 +487,12 @@ class ElementorGenerator:
         for bp in n.hide_on: s[f"hide_{bp}"] = f"hidden-{bp}"
         if n.place is not None: s.pop("width", None); self._place(s, n, True)
         img = next((f for f in n.style.fills if f.kind == "image" and f.asset_ref), None)
-        if img and img.asset_ref.startswith("gfx-") and s.get("background_image"):
+        if img and img.asset_ref.startswith("gfx-") and s.get("background_image") and n.place is not None and n.place.mobile_keep:
+            # outline keeps its shape: height follows the group's width (screen minus the 16px sides, capped at its Figma width)
+            ratio = round(n.place.w / 100 * n.box.height / max(n.box.width, 1), 4)
+            g = next((m.max_w for m in ir.nodes if m.id == n.parent_id), None) or 9999
+            s["min_height_mobile"] = {"unit": "custom", "size": f"calc(min(100vw - 32px, {g:g}px) * {ratio:g})", "sizes": []}
+        elif img and img.asset_ref.startswith("gfx-") and s.get("background_image"):
             # drawn card shape: keeps its proportions on phones so the text stays inside it; cards of the same row
             # (e.g. steps 1-4) shrink by the same factor so they all look the same size
             s["width_mobile"] = _dim(round(n.box.width * self._card_scale(n), 1))

@@ -28,8 +28,15 @@ TEXT_ALIGN = {"LEFT": "left", "CENTER": "center", "RIGHT": "right", "JUSTIFIED":
 
 def _safe(s: str) -> str: return re.sub(r"[^A-Za-z0-9_-]", "-", str(s))[:60]
 def _visible(n: dict) -> bool:
-    # Figma sends absoluteRenderBounds = null for layers that draw nothing (empty, fully clipped)
-    return n.get("visible", True) is not False and not ("absoluteRenderBounds" in n and n["absoluteRenderBounds"] is None)
+    # Figma sends absoluteRenderBounds = null for layers that draw nothing (empty, fully clipped); content of a
+    # slider card that lies outside the frame is kept (_unclip), because the slider scrolls it into view
+    if n.get("visible", True) is False: return False
+    return n.get("_unclip") or not ("absoluteRenderBounds" in n and n["absoluteRenderBounds"] is None)
+
+
+def _unclip(n: dict):
+    n["_unclip"] = True
+    for k in n.get("children") or []: _unclip(k)
 
 
 def _hex(c: dict | None, opacity: float = 1.0) -> str | None:
@@ -232,7 +239,7 @@ class FigmaImporter:
         """Figma designs are usually desktop-only, so phones get an inferred layout (flagged as inferred):
         side padding shrinks to 16px, and rows too wide for a phone stack vertically."""
         p = list(L["padding"]); side = 16 if full else None   # full-width sections always keep 16px from the screen edge
-        m = dict(L, padding=[min(p[0], 48), side if full else min(p[1], 16), min(p[2], 48), side if full else min(p[3], 16)], gap=min(L["gap"], 24))
+        m = dict(L, padding=[min(p[0], 24), side if full else min(p[1], 16), min(p[2], 24), side if full else min(p[3], 16)], gap=min(L["gap"], 24))
         wide = L["direction"] == "row" and L["mode"] == "flex" and \
             sum(_box(k)["width"] for k in kids) + L["gap"] * max(0, len(kids) - 1) > 420
         if wide: m.update(direction="column", main_align="start", cross_align="stretch" if L["cross_align"] == "stretch" else L["cross_align"])
@@ -318,9 +325,24 @@ class FigmaImporter:
             kids = [v if k is a else k for k in kids if not any(k is b for b in on_top)]
         return kids
 
+    def _slides(self, kids: list[dict]):
+        """A card mostly beyond the frame's right edge that matches a visible card beside it (same size, same
+        line) is the next slide of a slider (Figma shows only its edge): it is kept whole, hidden parts included."""
+        if not self.clip: return
+        right = self.clip["x"] + self.clip["width"]
+        shown = [k for k in kids if _visible(k) and _box(k)["x"] + _box(k)["width"] <= right + 1 and _box(k)["width"] > 200]
+        for k in kids:
+            b = _box(k)
+            if k.get("visible", True) is False or not (b["x"] < right < b["x"] + b["width"]): continue
+            if any(abs(b["width"] - _box(s)["width"]) <= 0.08 * b["width"] and abs(b["height"] - _box(s)["height"]) <= 0.08 * b["height"]
+                   and abs(b["y"] - _box(s)["y"]) <= 20 and _box(s)["x"] < b["x"] for s in shown):
+                _unclip(k); k["_slide"] = True
+                self._warn(k.get("id", ""), "slide_kept", f"'{k.get('name', '')}' continues past the page edge like a slider: "
+                                                          "kept, and its row scrolls sideways.")
+
     def _on_canvas(self, k: dict) -> bool:
         """Layers mostly outside the page frame (e.g. the hidden part of a slider) are left out."""
-        if not self.clip: return True
+        if not self.clip or k.get("_unclip"): return True
         b, c = _box(k), self.clip
         w = min(b["x"] + b["width"], c["x"] + c["width"]) - max(b["x"], c["x"])
         if b["width"] > 1 and w < 0.5 * b["width"]:
@@ -338,6 +360,7 @@ class FigmaImporter:
 
     def _container(self, n: dict, parent: str, ir_type: str = "container", ir_id: str | None = None):
         nid = ir_id or "n" + _safe(n["id"])
+        self._slides(n.get("children") or [])
         kids = [k for k in n.get("children") or [] if _visible(k) and self._on_canvas(k) and not self._decorative(k)]
         bg, kids = self._split_background(n, kids)
         if n.get("layoutMode") not in ("HORIZONTAL", "VERTICAL", "GRID"): kids = self._stack(kids)
@@ -383,10 +406,25 @@ class FigmaImporter:
         W = max(box["width"], 1.0); pct = lambda v: round(v / W * 100, 3)
         if direction == "column":
             prev = box["y"]; pd = None
-            for d in kids:
+            # a card-sized group of layers that overlap on purpose (an icon on a card's border...): phones keep the
+            # same arrangement, scaled with the screen (the % placement already scales); whole sections don't
+            layered = W <= 700 and len(kids) > 1 and any(d["box"]["y"] < p["box"]["y"] + p["box"]["height"] - 4 for p, d in zip(kids, kids[1:]))
+            if layered: me["max_w"] = round(W, 1)   # scales down on phones, never up past its Figma size on tablets
+            # phones: the container's own top padding already spaces the first layer (no padding + margin stacking)
+            ptop = next((o["layout"]["padding"][0] for o in me.get("responsive") or [] if o.get("layout")), me["layout"]["padding"][0])
+            for i, d in enumerate(kids):
                 b = d["box"]; mt = b["y"] - prev; ml = b["x"] - box["x"]
-                d["place"] = {"mt": pct(mt), "ml": pct(ml), "w": pct(b["width"]), "mobile_mt": round(min(max(mt, 0), 32), 1)}
-                if pd is not None and _beside(pd["box"], b) and d["type"] != "embed":
+                pmt = min(max(mt, 0), 32) if i else max(0.0, min(max(mt, 0), 32) - ptop)
+                d["place"] = {"mt": pct(mt), "ml": pct(ml), "w": pct(b["width"]), "mobile_mt": round(pmt, 1)}
+                if layered and d["type"] != "embed":   # the layer and everything inside it keep their % placement
+                    d["place"]["mobile_keep"] = True
+                    todo = [d["id"]]
+                    while todo:
+                        pid = todo.pop()
+                        for c in self.nodes:
+                            if c.get("parent_id") == pid and c.get("place") and c["type"] != "embed":
+                                c["place"]["mobile_keep"] = True; todo.append(c["id"])
+                elif pd is not None and _beside(pd["box"], b) and d["type"] != "embed":
                     # e.g. an icon with its label next to it: stays side by side on phones when the pair fits
                     p0 = pd["box"]; d["place"].update(mobile_ml=round(b["x"] - p0["x"], 1), mobile_mt=round(b["y"] - p0["y"] - p0["height"], 1))
                 prev = b["y"] + b["height"]; pd = d
@@ -497,6 +535,13 @@ class FigmaImporter:
             d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(b, width=96, height=round(b["height"] * s_, 1))}]
             d["align_mobile"] = "end" if right and not left else "start"
 
+    def _styles(self, fr: dict, start: int, body: str):
+        """One hidden HTML block per page with the CSS of the typing headline and of sliders (Elementor's free
+        version has no page CSS)."""
+        if any(d.get("slider") or d["type"] == "image" or (d["type"] == "text" and d["text"].get("typing")) for d in self.nodes[start:]):
+            self._add({"id": body + ":styles", "figma_id": fr["id"] + ":styles", "parent_id": body, "type": "embed",
+                       "name": "Page styles", "box": {"x": 0, "y": 0, "width": 0, "height": 0}, "embed": {"kind": "style"}})
+
     def _typing(self, fr: dict, start: int, body: str):
         """Main headline (big text near the top): its last two words type themselves out on a loop, like the typing
         headlines of live sites. CSS only, so the headline stays an ordinary editable Elementor heading."""
@@ -509,8 +554,6 @@ class FigmaImporter:
         phrase = " ".join(words[-2:])
         if not d["text"]["content"].rstrip().endswith(phrase) or len(phrase) > 80: return
         d["text"]["typing"] = phrase
-        self._add({"id": body + ":styles", "figma_id": fr["id"] + ":styles", "parent_id": body, "type": "embed",
-                   "name": "Animation styles", "box": {"x": 0, "y": 0, "width": 0, "height": 0}, "embed": {"kind": "style"}})
         self._warn(d["id"], "animation_added", f"Typing animation added to \"{phrase}\" in the main headline.")
 
     def _has_text(self, k: dict) -> bool:
@@ -600,11 +643,14 @@ class FigmaImporter:
 
     def _row(self, row: list[dict], parent: str, rid: str, frame_box: dict, indent: float = 0):
         cols = self._columns(row)
+        slider = any(k.get("_slide") for k in row) and self.clip is not None   # before cards are grouped into columns
         if 1 < len(cols) and any(len(c) > 1 for c in cols):
             # e.g. headline + paragraph + badges on the left, a form on the right: make real columns
             row = [c[0] if len(c) == 1 else {"id": c[0]["id"] + ":col", "type": "FRAME", "name": "Column", "_virtual": True,
                                              "absoluteBoundingBox": self._bounds(c), "fills": [], "children": c} for c in cols]
         rb = self._bounds(row); bs = [_box(k) for k in row]
+        if slider:   # the row ends at the page edge; the rest of the cards are reached by scrolling it
+            rb = dict(rb, width=self.clip["x"] + self.clip["width"] - rb["x"])
         gaps = [max(0.0, bs[i + 1]["x"] - (bs[i]["x"] + bs[i]["width"])) for i in range(len(bs) - 1)]
         mids = [b["y"] + b["height"] / 2 for b in bs]
         cross = "center" if max(mids) - min(mids) <= 4 else "start"
@@ -618,10 +664,10 @@ class FigmaImporter:
         kind = self._row_kind(row, rb)
         mobile = self._mobile(layout, row)
         if kind == "header":   # logo + menu + phone: one compact row on phones, menu text hidden
-            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 16, 0, 16], gap=12,
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 0, 0, 0], gap=12,
                                                                                main_align="space-between", cross_align="center")}]
         elif kind == "images":  # badges / logos: stay in one (wrapping) row on phones, smaller
-            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 16, 0, 16], gap=12, wrap=True,
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 0, 0, 0], gap=12, wrap=True,
                                                                                main_align="center", cross_align="center")}]
         elif kind == "ticker":  # scrolling-ticker look: stays one clipped line on phones (like a marquee)
             mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, padding=[0, 0, 0, 0], gap=24, wrap=False,
@@ -632,7 +678,7 @@ class FigmaImporter:
         elif kind == "stats" and mobile:  # numbers + captions stacked on phones: centred
             mobile[0]["layout"].update(cross_align="center")
         if not self._add({"id": rid, "figma_id": row[0]["id"] + ":row", "parent_id": parent, "type": "container",
-                          "name": "Row", "box": rb, "layout": layout, "responsive": mobile}):
+                          "name": "Row", "box": rb, "layout": layout, "responsive": mobile, "slider": slider}):
             return
         start = len(self.nodes)
         for k in row: self._child(k, rid)
@@ -646,13 +692,13 @@ class FigmaImporter:
             a, b = (d for d in added if d.get("parent_id") == rid)
             a["place"]["mobile_mt"] = round(a["box"]["y"] - rb["y"], 1)
             b["place"].update(mobile_mt=round(b["box"]["y"] - rb["y"], 1), mobile_ml=round(b["box"]["x"] - a["box"]["x"] - a["box"]["width"], 1))
-        if kind == "images":
-            total = sum(_box(k)["width"] for k in row) + 12 * (len(row) - 1)
-            scale = min(1.0, 358 / total) if total else 1.0
+        if kind == "images":   # logos / badges: one line on phones, each keeping its share of the row (fits any width)
+            total = sum(_box(k)["width"] for k in row)
+            room = 100 - 5 * (len(row) - 1)              # ~5% of the row per 12px gap (fits down to 240px)
             for d in added:
-                if d.get("parent_id") == rid and d["type"] in ("image", "container"):
-                    w, h = d["box"]["width"] * scale, d["box"]["height"] * scale
-                    d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(d["box"], width=round(w, 1), height=round(h, 1))}]
+                if d.get("parent_id") == rid and d["type"] in ("image", "container") and total:
+                    d["mobile_share"] = round(min(100.0, d["box"]["width"] / total * room), 2)
+                    if d.get("place"): d["place"]["mobile_mt"] = 0   # one tidy line, centred
         if kind == "ticker":
             for d in added:
                 if d["type"] == "text": d["text"]["one_line"] = True
@@ -849,6 +895,7 @@ class FigmaImporter:
             if self.animate: self._typing(fr, start, "body-" + _safe(fr["id"]))
             self._corner_decor(start)
             self._centred_text(start)
+            self._styles(fr, start, "body-" + _safe(fr["id"]))
         assets, data = self._fetch_assets()
         refs = self._references([fr["id"] for fr in frames])
         try:

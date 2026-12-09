@@ -36,6 +36,22 @@ def _px(d) -> str | None:
 _CLAMP = re.compile(r"clamp\(\d{1,3}(\.\d+)?px, \d{1,2}(\.\d+)?vw, \d{1,3}(\.\d+)?px\)")
 
 
+_CALC = re.compile(r"calc\(min\(100vw - \d{1,3}px, \d{1,4}(\.\d)?px\) \* \d{1,2}(\.\d{1,4})?\)")
+_CAP = re.compile(r"min\(100%, \d{1,4}(\.\d)?px\)|calc\(100% \+ \d{1,3}px\)")
+
+
+def _calc(d) -> str | None:
+    """The generator's own phone height rule calc((100vw - Npx) * r); nothing else passes."""
+    if isinstance(d, dict) and d.get("unit") == "custom" and _CALC.fullmatch(str(d.get("size", ""))): return str(d["size"])
+    return None
+
+
+def _cap(d) -> str | None:
+    """The generator's own width cap min(100%, Npx); nothing else passes."""
+    if isinstance(d, dict) and d.get("unit") == "custom" and _CAP.fullmatch(str(d.get("size", ""))): return str(d["size"])
+    return None
+
+
 def _fs(d) -> str | None:
     """Font size: px, or the generator's fluid clamp(px, vw, px) custom value (validated, nothing else passes)."""
     if isinstance(d, dict) and d.get("unit") == "custom":
@@ -224,14 +240,16 @@ class PreviewRenderer:
                     d += [f'background-image:{layer}url("{src}")', f"background-size:{size}", "background-position:center", "background-repeat:no-repeat"]
                 if (v := _px(s.get("min_height"))): d.append(f"min-height:{v}")
                 if s.get("overflow") == "hidden": d.append("overflow:hidden")
+                if s.get("overflow") == "auto": d.append("overflow-x:auto")
                 if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
             if (v := _sides(s.get("padding" + sfx))): d.append(f"padding:{v}")
+            if bp and (v := _px(s.get("min_height" + sfx)) or _calc(s.get("min_height" + sfx))): d.append(f"min-height:{v}")
             g = s.get("flex_gap" + sfx)
             if isinstance(g, dict) and (r := _n(g.get("row"))) is not None and (c := _n(g.get("column"))) is not None:
                 d.append(f"gap:{r:g}px {c:g}px")
             if s.get("flex_direction" + sfx) in ("row", "column"): d.append(f"flex-direction:{s['flex_direction' + sfx]}")
             if bp and s.get("flex_wrap" + sfx) == "wrap": d.append("flex-wrap:wrap")
-            if bp and (v := _len(s.get("width" + sfx))): d.append(f"width:{v}")
+            if bp and (v := _len(s.get("width" + sfx)) or _cap(s.get("width" + sfx))): d.append(f"width:{v}")
             if bp: d += self._backdrop(s, sfx)
             if (v := _sides(s.get("margin" + sfx))): d.append(f"margin:{v}")
             if bp and s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none")
@@ -242,7 +260,8 @@ class PreviewRenderer:
                 d.append(f"grid-template-columns:repeat({int(k)},1fr)")
             self._rule(bp, cls, d)
         kids = "".join(self._el(c) for c in e.get("elements", []) if isinstance(c, dict))
-        return f'<div class="{cls} e-container">{kids}</div>'
+        extra = " f2e-slider" if s.get("css_classes") == "f2e-slider" else ""   # only the converter's own class
+        return f'<div class="{cls} e-container{extra}">{kids}</div>'
 
     def _widget(self, e, cls, s) -> str:
         wt = e.get("widgetType")

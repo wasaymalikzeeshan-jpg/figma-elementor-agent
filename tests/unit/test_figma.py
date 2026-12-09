@@ -452,7 +452,7 @@ def test_desktop_text_scales_with_narrower_laptop_screens(tmp_path):
     assert s["typography_line_height"]["unit"] == "em"             # line spacing follows the text size
     assert s["typography_font_size_mobile"]["size"] == 32           # phones keep their own px size
     s2 = _settings(r, "t2")                                        # 25px body text: own px size on tablet/phone too
-    assert s2["typography_font_size_tablet"]["size"] == 25 and s2["typography_font_size"]["size"].startswith("clamp(15px")
+    assert s2["typography_font_size_tablet"]["size"] == 22 and s2["typography_font_size"]["size"].startswith("clamp(15px")
     old = ElementorGenerator(ElementorProfile.from_version("3.16.0")).generate_pages(r.ir)   # no custom units before 3.18
     assert not any(isinstance(e["settings"].get("typography_font_size"), dict) and e["settings"]["typography_font_size"].get("unit") == "custom"
                    for p in old for e in _flat(p.elements))
@@ -792,3 +792,92 @@ def test_centred_headings_stay_centred_and_corner_icons_stay_small_on_phones():
     s = _settings(r, "ic")
     assert s["_flex_align_self_mobile"] == "flex-end" and s["_flex_align_self_tablet"] == "flex-end"
     assert s["_element_custom_width_mobile"]["size"] == 96
+
+def test_lines_of_lists_end_at_their_last_visible_character():
+    from backend.elementor.generator import _rich_html
+    from backend.design_ir.schema import Text
+    t = Text(content="Matter: \n       CPA, ROAS (Efficiency     \n       Ratio)", font_family="Inter", font_size=25,
+             list_lines=[True, False, False])
+    h = _rich_html(t, True)
+    assert "Efficiency</p>" in h or "Efficiency<br>" in h                          # no run of spaces wrapping onto a line
+    assert "Efficiency \u00a0" not in h
+
+def _slider_file():
+    def card(i, x):
+        return {"id": f"c{i}", "type": "GROUP", "name": f"Card {i}", "absoluteBoundingBox": BB(x, 300, 1368, 631),
+                "absoluteRenderBounds": BB(x, 300, max(0, min(1368, 1920 - x)), 631), "children": [
+                    {"id": f"bg{i}", "type": "RECTANGLE", "name": "bg", "absoluteBoundingBox": BB(x, 300, 1368, 631),
+                     "fills": [{"type": "SOLID", "color": RGB(0.9, 0.9, 0.9)}]},
+                    dict(text(f"t{i}", f"Case study {i}", x + 57, 420, 462, 130, size=60),
+                         absoluteRenderBounds=BB(x + 57, 420, 400, 130) if x + 57 < 1920 else None)]}
+    return {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+            "absoluteBoundingBox": BB(0, 0, 1920, 1200), "fills": [], "children": [
+                text("h", "Featured Case Studies", 163, 100, 867, 90, size=80), card(1, 163), card(2, 1598)]}}
+
+def test_slider_card_past_the_page_edge_is_kept_and_its_row_scrolls():
+    r = run("1:2", client=FakeClient(_slider_file())); m = by_fid(r)
+    assert "t2" in m and m["t2"].text.content == "Case study 2"                    # hidden part of the slide kept
+    row = next(n for n in r.ir.nodes if n.slider)
+    assert row.slider and row.box.x + row.box.width <= 1920                        # row ends at the page edge
+    s = _settings(r, None, row.id)
+    assert s["overflow"] == "auto" and s["css_classes"] == "f2e-slider"
+    st = next(n for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "style")
+    assert "scroll-snap-type:x mandatory" in _settings(r, None, st.id)["html"]          # snaps card by card, no scrollbar
+    assert any(w["code"] == "slide_kept" for w in r.warnings)
+
+def test_overlapping_icon_and_card_keep_their_arrangement_scaled_on_phones():
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 900), "fills": [], "children": [
+             {"id": "col", "type": "GROUP", "name": "step", "absoluteBoundingBox": BB(156, 100, 418, 360), "children": [
+                 {"id": "ic", "type": "RECTANGLE", "name": "icon", "absoluteBoundingBox": BB(234, 100, 94, 94), "fills": [{"type": "IMAGE", "imageRef": "ref_icon"}]},
+                 {"id": "card", "type": "RECTANGLE", "name": "card", "absoluteBoundingBox": BB(156, 143, 418, 316),
+                  "fills": [{"type": "IMAGE", "imageRef": "ref_photo"}]}]}]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    ic, card = m["ic"].place, m["card"].place
+    assert ic.mobile_keep and card.mobile_keep and card.mt < 0                      # overlap kept, scales with the screen
+    si = _settings(r, "ic")
+    assert si["_margin_mobile"] == si["_margin"] and si["_element_custom_width_mobile"]["unit"] == "%"
+    sc = _settings(r, None, m["card"].id) if m["card"].type.value == "container" else _settings(r, "card")
+    assert sc.get("_margin_mobile", sc.get("margin_mobile")) is not None
+    grp = next(n for n in r.ir.nodes if n.max_w)
+    assert grp.max_w == 418 and _settings(r, None, grp.id)["width_mobile"]["size"] == "min(100%, 418px)"   # never wider on tablets
+    assert si["_css_classes"] == "f2e-img"                                       # no empty text line around the icon
+    st = next(n for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "style")
+    assert ".f2e-img,.f2e-img .elementor-widget-container{line-height:0}" in _settings(r, None, st.id)["html"]
+
+def test_full_width_sections_reach_the_screen_edges_on_phones_without_extra_top_space():
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 1400), "fills": [], "children": [
+             {"id": "hero", "type": "GROUP", "name": "hero", "absoluteBoundingBox": BB(0, 0, 1920, 700), "children": [
+                 {"id": "bg", "type": "RECTANGLE", "name": "bg", "absoluteBoundingBox": BB(0, 0, 1920, 700),
+                  "fills": [{"type": "SOLID", "color": RGB(0.1, 0.1, 0.1)}]},
+                 text("h1", "Big headline here", 163, 60, 900, 90, size=72),
+                 text("p1", "Some words below it", 163, 200, 700, 60, size=20)]},
+             text("h2", "Next section", 163, 800, 900, 90, size=60)]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    sec = next(n for n in r.ir.nodes if n.parent_id and n.parent_id.startswith("body-") and n.type.value == "container")
+    ss = _settings(r, None, sec.id)
+    assert ss["margin_mobile"]["left"] == "-16" and ss["margin_mobile"]["right"] == "-16"
+    assert ss["width_mobile"]["size"] == "calc(100% + 32px)"                      # background runs edge to edge
+    lay = next(o.layout for o in sec.responsive if o.layout)
+    assert m["h1"].place.mobile_mt + lay.padding[0] <= 32                         # padding + margin don't stack up
+
+def test_logo_rows_share_the_width_on_phones_and_body_text_gets_smaller():
+    r = run("1:2", client=FakeClient(freeform_file()))
+    s2 = _settings(r, "t2")                                                       # 25px body text
+    assert s2["typography_font_size_mobile"]["size"] == 18 and s2["typography_font_size_tablet"]["size"] == 22
+
+def test_badge_row_stays_one_tidy_line_on_phones():
+    imgs = [(163, 798, 121, 130), (326, 799, 96, 130), (480, 825, 215, 78), (753, 825, 197, 77)]
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 1100), "fills": [], "children": [
+             text("h", "Headline", 163, 600, 900, 90, size=72)] + [
+             {"id": f"b{i}", "type": "RECTANGLE", "name": f"badge {i}", "absoluteBoundingBox": BB(*bx),
+              "fills": [{"type": "IMAGE", "imageRef": f"ref_b{i}"}]} for i, bx in enumerate(imgs)]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    shares = [m[f"b{i}"].mobile_share for i in range(4)]
+    assert all(shares) and sum(shares) + 5 * 3 <= 100.01                          # fits with its 12px gaps
+    assert all(m[f"b{i}"].place.mobile_mt == 0 for i in range(4))                  # same line, not staggered
+    row = m["b0"].parent_id
+    lay = next(o.layout for o in next(n for n in r.ir.nodes if n.id == row).responsive if o.layout)
+    assert lay.padding[1] == lay.padding[3] == 0 and lay.wrap                     # its section already has the 16px sides

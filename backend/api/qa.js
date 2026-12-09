@@ -101,7 +101,7 @@
     texts.concat(media).forEach(function (el) {
       var v = visibleArea(win, el), r = el.getBoundingClientRect();
       if (v.r > width + 1 || v.l < -1) add("error", "off_screen", el, "Sticks out of the screen by " + Math.round(Math.max(v.r - width, -v.l)) + "px.");
-      else if (r.width > 0 && (v.r - v.l) < r.width * 0.5 && width < 1281)
+      else if (r.width > 0 && (v.r - v.l) < r.width * 0.5 && width < 1281 && !el.closest(".f2e-slider"))   // slides are scrolled to
         add("warning", "cropped", el, "More than half of it is cropped by its section on a " + width + "px screen.");
     });
 

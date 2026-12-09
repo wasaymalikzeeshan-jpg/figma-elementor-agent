@@ -52,6 +52,11 @@ TYPE_CSS = (".f2e-type{display:inline-block;white-space:nowrap;vertical-align:bo
             "@media (prefers-reduced-motion:reduce){.f2e-type{animation:none}}")
 
 
+SLIDER_CSS = (".f2e-slider{scroll-snap-type:x mandatory;scrollbar-width:none;-webkit-overflow-scrolling:touch}"
+              ".f2e-slider::-webkit-scrollbar{display:none}"
+              ".f2e-slider>.e-con,.f2e-slider>.elementor-element{scroll-snap-align:start}")
+
+
 def menu_html(e: Embed) -> str:
     links = "".join(f'<a href="{html.escape(safe_href(l.href), quote=True)}">{html.escape(l.label)}</a>' for l in e.links)
     style = f"--f2e-c:{e.color};--f2e-bg:{e.panel};{_font(e)}font-size:{e.font_size:g}px;font-weight:{e.font_weight}"
@@ -79,8 +84,13 @@ def marquee_html(e: Embed, src: Callable[[str], str]) -> str:
             f'{sets}</div></div><style>{MARQUEE_CSS}</style>')
 
 
+# Elementor shows a picture inline on a text line: one smaller than the line height (an icon) gets a few px of
+# empty line around it, which moves everything below. The converter's pictures are sized exactly, so no line box.
+IMG_CSS = ".f2e-img,.f2e-img .elementor-widget-container{line-height:0}"
+
+
 def style_html() -> str:
-    return f"<style>{TYPE_CSS}</style>"
+    return f"<style>{TYPE_CSS}{SLIDER_CSS}{IMG_CSS}</style>"
 
 
 def render(e: Embed, src: Callable[[str], str]) -> str:

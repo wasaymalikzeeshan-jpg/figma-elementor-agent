@@ -145,6 +145,7 @@ class Place(BaseModel):
     w: float = Field(0, ge=0)   # width, % of parent width
     mobile_mt: float = 0  # margin-top on phones, px
     mobile_ml: Optional[float] = None   # phones: px to the right of the column's left, for a layer kept beside the previous one
+    mobile_keep: bool = False   # phones/tablets keep this % placement: a card-sized group of overlapping layers scales as a whole
 
 
 class Node(BaseModel):
@@ -165,7 +166,10 @@ class Node(BaseModel):
     hide_on: list[Literal["tablet", "mobile"]] = []
     place: Optional[Place] = None
     mobile_backdrop: Optional["MobileBackdrop"] = None
+    max_w: Optional[float] = None   # phones/tablets: never wider than this (px) - a card-sized group of overlapping layers
     embed: Optional[Embed] = None
+    mobile_share: Optional[float] = Field(None, gt=0, le=100)   # phones/tablets: % of its row's width (logo rows)
+    slider: bool = False   # a row of cards that continues past the page edge: scrolls sideways (desktop)
     align_mobile: Optional[Literal["start", "end"]] = None   # phones/tablets: side of the screen it keeps (corner decorations)
     confidence: float = Field(1.0, ge=0, le=1)
     warnings: list[Warning_] = []
