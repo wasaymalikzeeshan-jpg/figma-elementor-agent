@@ -8,7 +8,7 @@ Preview and export are built from the same stored `document.json`; a test assert
 **Put it online:** see [documentation/DEPLOY.md](documentation/DEPLOY.md) (GitHub + Render, free).
 **Run on Windows:** double-click `start-windows.bat`, then open http://127.0.0.1:8000/ (app key: `local-dev-only-please-change`).
 
-## Verified (`python -m pytest tests`: 103 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
+## Verified (`python -m pytest tests`: 108 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
 - **Web dashboard** at `/`: app key, Figma link + token, Convert, Desktop/Tablet/Mobile preview, page switcher,
   conversion notes, Elementor ZIP download, recent previews, demo button that needs no Figma
 - **Check accuracy** (dashboard button, `backend/api/qa.js`): measures every text/image/button against its Figma
@@ -26,6 +26,13 @@ Preview and export are built from the same stored `document.json`; a test assert
   directions (HTML widget, CSS); statistics such as $125M+ -> Elementor Counter widget counting up over 2 s; the main
   headline's last two words type themselves out (CSS on an ordinary heading). Dashboard switch "Add live-site
   animations" (API `animations: false`) keeps everything static; the phone menu is always added
+- **Tablets (768-1024px) use the stacked phone layout** with their own larger text sizes (a desktop free-form
+  layout shrunk to tablet width splits words); desktop menu words are real links, the hamburger shows on tablets
+  and phones only
+- **Pictures Figma crops or turns** (e.g. one icon out of a sheet of icons) are taken from Figma's own render;
+  corner decorations stay small on their side on phones; images keep natural proportions on tablets/phones;
+  centred headings stay centred
+- **Check accuracy** also flags words split over two lines
 - **Phones:** a small icon with its label (e.g. a step icon and "STEP 1") stays side by side; tall Figma line spacing capped when headings wrap; ticker/marquee rows (running past the page edge)
   show one phrase per line sized to the screen; artwork behind stacked text kept but faded
 - **Exact placement:** free-form layers keep their Figma offsets as % of the frame width (negative margins keep

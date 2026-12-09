@@ -56,6 +56,22 @@ def _image_ref(n: dict) -> str | None:
     return next((f.get("imageRef") for f in _fills(n) if f.get("type") == "IMAGE" and f.get("imageRef")), None)
 
 
+def _cropped(n: dict) -> bool:
+    """Figma shows only part of the picture (imageTransform crop, e.g. one icon out of a sheet of icons) or turns
+    it: the raw picture would look different, so Figma's own render of the layer is used instead."""
+    f = next((f for f in _fills(n) if f.get("type") == "IMAGE" and f.get("imageRef")), None)
+    if not f: return False
+    b = _box(n)
+    if b["width"] > 1200 or b["height"] > 1200: return False          # big photos: cover-cropping is close enough
+    if abs(float(n.get("rotation") or 0)) > 0.01: return True
+    t = f.get("imageTransform")
+    if f.get("scaleMode") in ("STRETCH", "CROP") and isinstance(t, list) and len(t) == 2:
+        try: a, d = float(t[0][0]), float(t[1][1])
+        except (TypeError, ValueError, IndexError): return False
+        return a < 0.75 or d < 0.75                                      # a quarter or more of the picture is hidden
+    return False
+
+
 def _radius(n: dict) -> list[float]:
     rr = n.get("rectangleCornerRadii")
     if isinstance(rr, list) and len(rr) == 4: return [float(v or 0) for v in rr]
@@ -445,6 +461,7 @@ class FigmaImporter:
             if c and re.fullmatch(r"\+?[\d\s().\-\u00a0]{7,20}", c):
                 links.append({"label": c.replace("\u00a0", " ")[:60], "href": "tel:" + re.sub(r"[^\d+]", "", c)})
         t = nav["text"]
+        t["links"] = links[:len(labels)]   # desktop: the menu words themselves become links
         self._add({"id": rid + ":menu", "figma_id": nav["figma_id"] + ":menu", "parent_id": rid, "type": "embed", "name": "Phone menu",
                    "box": {"x": rb["x"] + rb["width"] - 44, "y": rb["y"], "width": 44, "height": 44},
                    "embed": {"kind": "menu", "links": links, "color": (t.get("color") or "#ffffff")[:7],
@@ -452,6 +469,33 @@ class FigmaImporter:
         added.append(self.nodes[-1])
         self._warn(rid, "menu_added", f"Phone hamburger menu added with {', '.join(labels)}; its links point to pages with those "
                                       "names (e.g. /about-us/) - create them or change the links in the HTML widget.")
+
+    def _centred_text(self, start: int):
+        """A text box placed in the middle of the page (centred heading) keeps the centring on phones/tablets, where
+        the box becomes full width and its left-aligned text would otherwise hug the left edge."""
+        clip = self.clip
+        if not clip: return
+        mid, W = clip["x"] + clip["width"] / 2, clip["width"]
+        for d in self.nodes[start:]:
+            if d["type"] != "text" or d["text"].get("align_mobile") or d["text"]["align"] != "left": continue
+            b = d["box"]
+            if b["width"] < 0.7 * W and abs(b["x"] + b["width"] / 2 - mid) <= 0.015 * W and b["x"] - clip["x"] > 0.1 * W:
+                d["text"]["align_mobile"] = "center"
+
+    def _corner_decor(self, start: int):
+        """Decorative pictures sitting at the page's left/right edge on their own (e.g. a blurred social icon in a
+        section corner): on phones/tablets they stay small (96px) on their side instead of filling a whole row."""
+        clip = self.clip
+        if not clip: return
+        by = {d["id"]: d for d in self.nodes}
+        for d in self.nodes[start:]:
+            b = d["box"]; par = by.get(d.get("parent_id") or "")
+            if d["type"] != "image" or not par or par["type"] == "page" or not (120 <= b["width"] <= 400): continue
+            left = b["x"] - clip["x"] <= 24; right = clip["x"] + clip["width"] - (b["x"] + b["width"]) <= 24
+            if not (left or right): continue
+            s_ = 96 / b["width"]
+            d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(b, width=96, height=round(b["height"] * s_, 1))}]
+            d["align_mobile"] = "end" if right and not left else "start"
 
     def _typing(self, fr: dict, start: int, body: str):
         """Main headline (big text near the top): its last two words type themselves out on a loop, like the typing
@@ -619,11 +663,13 @@ class FigmaImporter:
                 for i, d in enumerate(top):
                     if i != first: d["hide_on"] = sorted(set(d.get("hide_on") or []) | {"mobile"})
         if kind == "header":
+            menu = any(x["type"] == "embed" for x in added)
             for d in added:
-                if d.get("parent_id") == rid and d["type"] == "text": d["hide_on"] = ["mobile"]
-                if d.get("parent_id") == rid and d["type"] == "image" and d["box"]["width"] <= 60 and any(x["type"] == "embed" for x in added):
-                    d["hide_on"] = ["mobile"]   # e.g. the phone icon: the number moves into the phone menu
-                if d.get("parent_id") == rid and d["type"] == "image" and d["box"]["width"] > 160:
+                if d.get("parent_id") != rid: continue
+                if d["type"] == "text": d["hide_on"] = ["tablet", "mobile"] if menu else ["mobile"]
+                if d["type"] == "image" and d["box"]["width"] <= 60 and menu:
+                    d["hide_on"] = ["tablet", "mobile"]   # e.g. the phone icon: the number moves into the menu
+                if d["type"] == "image" and d["box"]["width"] > 160:   # logo: at most 160px wide on phones
                     s_ = 160 / d["box"]["width"]
                     d["responsive"] = [{"breakpoint": "mobile", "inferred": True, "box": dict(d["box"], width=160, height=round(d["box"]["height"] * s_, 1))}]
         if kind == "stats":
@@ -728,7 +774,8 @@ class FigmaImporter:
             if n.get("_stack") and not n.get("_render_bg") and len(n["children"]) == 1 and n["children"][0].get("type") == "TEXT" and not _image_ref(n) \
                     and b["height"] <= 120 and b["width"] <= 600 and any(f.get("type") == "SOLID" for f in _fills(n)):
                 return self._button(n, parent, n["children"][0])
-            if _image_ref(n) and not n.get("children"): return self._image_fill(n, parent, _image_ref(n))
+            if _image_ref(n) and not n.get("children"):
+                return self._rendered(n, parent) if _cropped(n) else self._image_fill(n, parent, _image_ref(n))
             if not n.get("_stack") and not n.get("_virtual") and self._all_shapes(n) and b["width"] <= 2400 and b["height"] <= 2400: return self._rendered(n, parent)
             return self._container(n, parent)
         if t == "LINE" and (b["height"] < 1 or b["width"] < 1):
@@ -742,7 +789,7 @@ class FigmaImporter:
                 return
         if t in SHAPES:
             ref = _image_ref(n)
-            if ref: return self._image_fill(n, parent, ref)
+            if ref: return self._rendered(n, parent) if _cropped(n) else self._image_fill(n, parent, ref)
             if b["width"] < 1 and b["height"] < 1: return
             return self._rendered(n, parent)
         if t not in SILENT_SKIP:
@@ -800,6 +847,8 @@ class FigmaImporter:
             start = len(self.nodes)
             self._container(fr, pid, ir_type="section", ir_id="body-" + _safe(fr["id"]))
             if self.animate: self._typing(fr, start, "body-" + _safe(fr["id"]))
+            self._corner_decor(start)
+            self._centred_text(start)
         assets, data = self._fetch_assets()
         refs = self._references([fr["id"] for fr in frames])
         try:

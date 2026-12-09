@@ -426,7 +426,7 @@ def test_phone_header_badges_and_stats(tmp_path):
         kids.append({"id": f"st{i}", "type": "GROUP", "name": "stat", "absoluteBoundingBox": BB(x, 1100, 300, 150), "children": [
             text(f"sn{i}", "$125M+", x, 1100, 300, 90, size=90, weight=700), text(f"sc{i}", "in Ad Spend", x, 1200, 260, 40, size=25)]})
     m = by_fid(run("1:2", client=FakeClient(f)))
-    assert m["nav"].hide_on == ["mobile"] and m["num"].hide_on == ["mobile"]          # header: menu text hidden on phones
+    assert m["nav"].hide_on == ["tablet", "mobile"] and m["num"].hide_on == ["tablet", "mobile"]   # hamburger on tablets + phones
     assert m["logo"].responsive[0].box.width == 160                                     # ...logo smaller
     hdr = m["logo:row"] if "logo:row" in m else next(n for n in m.values() if n.id == m["logo"].parent_id)
     assert hdr.responsive[0].layout.direction == "row"                                  # ...stays one row
@@ -470,7 +470,7 @@ def test_renderer_only_accepts_the_generators_clamp_values():
 def test_images_keep_figma_frame_size_and_crop_instead_of_stretching(tmp_path):
     r = run("1:2", client=FakeClient(freeform_file()))
     s = _settings(r, "badge")
-    assert s["height"]["size"] == 130 and s["object-fit"] == "cover" and s["height_mobile"]["size"] == ""
+    assert s["height"]["size"] == 130 and s["object-fit"] == "cover" and s["height_mobile"] == {"unit": "custom", "size": "auto", "sizes": []}   # natural proportions on phones
     info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
     html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
     assert "object-fit:cover" in html_ and "height:auto" in html_       # phones go back to natural height
@@ -535,7 +535,7 @@ def test_phones_keep_artwork_behind_stacked_text_faded(tmp_path):
     assert m["c3"].text.align_mobile == "center"
     info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
     html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
-    desktop, phone = html_.split("@media (max-width:767px)", 1)
+    desktop, phone = html_.split("@media (max-width:1024px)", 1)                  # tablets share the phone layout
     assert "linear-gradient(#00000099,#00000099)" in phone and "#00000099" not in desktop   # desktop exactly as Figma
     assert "linear-gradient(#80000099,#80000099),url(" in phone and "100% 100%,contain" in phone
     st = _settings(r, None, row.id)                                           # imported by Elementor: in the main image field
@@ -647,9 +647,9 @@ def test_header_menu_becomes_a_hamburger_on_phones(tmp_path):
     menu = next(n for n in r.ir.nodes if n.type.value == "embed")
     assert [l.label for l in menu.embed.links] == ["About Us", "Services", "Case Study", "(925) 391-0389"]
     assert [l.href for l in menu.embed.links] == ["/about-us/", "/services/", "/case-study/", "tel:9253910389"]
-    assert m["nav"].hide_on == ["mobile"] and m["ph"].hide_on == ["mobile"] and not m["logo"].hide_on
+    assert m["nav"].hide_on == ["tablet", "mobile"] and m["ph"].hide_on == ["tablet", "mobile"] and not m["logo"].hide_on
     s = _settings(r, None, menu.id)
-    assert s["hide_desktop"] == "hidden-desktop" and s["hide_tablet"] == "hidden-tablet" and "hide_mobile" not in s
+    assert s["hide_desktop"] == "hidden-desktop" and "hide_tablet" not in s and "hide_mobile" not in s
     assert "<details>" in s["html"] and 'href="/services/"' in s["html"] and "<script" not in s["html"]
     info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
     page = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
@@ -720,3 +720,75 @@ def test_phone_menu_is_just_the_button_on_phones():
     menu = next(n for n in r.ir.nodes if n.type.value == "embed")
     s = _settings(r, None, menu.id)
     assert s["_element_custom_width_mobile"]["size"] == 44 and s["_margin_mobile"]["left"] == "0"
+
+def test_desktop_menu_words_are_links_and_hamburger_is_for_tablet_and_phone(tmp_path):
+    r = run("1:2", client=FakeClient(_header_file())); m = by_fid(r)
+    nav = m["nav"]
+    assert nav.hide_on == ["tablet", "mobile"] and [l.href for l in nav.text.links] == ["/about-us/", "/services/", "/case-study/"]
+    s = _settings(r, "nav")
+    t = s.get("title") or s.get("editor")
+    assert '<a href="/about-us/" style="color:inherit;text-decoration:none">About Us</a>' in t and '>Case Study</a>' in t
+    assert " " in t                                                          # Figma's spacing between the words kept
+    menu = next(n for n in r.ir.nodes if n.type.value == "embed")
+    ms = _settings(r, None, menu.id)
+    assert ms["hide_desktop"] == "hidden-desktop" and "hide_tablet" not in ms and ms["_element_custom_width_tablet"]["size"] == 44
+    assert m["tel"].hide_on == ["tablet", "mobile"] and m["ph"].hide_on == ["tablet", "mobile"]
+
+def test_cropped_or_turned_pictures_are_drawn_by_figma():
+    from backend.figma.importer import _cropped
+    pic = lambda **kw: {"type": "RECTANGLE", "absoluteBoundingBox": BB(0, 0, 222, 206), **kw,
+                        "fills": [{"type": "IMAGE", "imageRef": "r", "scaleMode": "STRETCH",
+                                   "imageTransform": [[0.181, 0, 0.203], [0, 0.168, 0.119]]}]}
+    assert _cropped(pic())                                                        # one icon out of a sheet of icons
+    turned = pic(); turned["fills"][0]["imageTransform"] = [[1, 0, 0], [0, 1, 0]]; turned["rotation"] = 3.14159
+    assert _cropped(turned)
+    plain = pic(); plain["fills"][0]["imageTransform"] = [[0.95, 0, 0.02], [0, 0.97, 0]]
+    assert not _cropped(plain)                                                    # nearly whole picture: used as is
+    big = pic(); big["absoluteBoundingBox"] = BB(0, 0, 1920, 997)
+    assert not _cropped(big)
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 600), "fills": [], "children": [dict(pic(), id="orb", name="orbit"),
+                                                                                text("t", "Hello there", 600, 100, 400, 40, size=30)]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    assert m["orb"].asset_ref == "gfx-orb"                                          # Figma's render, not the raw sheet
+
+def test_preview_hides_the_hamburger_on_desktop(tmp_path):
+    r = run("1:2", client=FakeClient(_header_file()))
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    page = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    desk = re.search(r"@media \(min-width:1025px\)\{([^@]*)\}", page).group(1)
+    menu = next(n for n in r.ir.nodes if n.type.value == "embed")
+    from backend.elementor.generator import _eid
+    assert f".e-{_eid(menu.id)}{{display:none!important}}" in desk
+
+
+def test_tablets_get_the_stacked_phone_layout_with_their_own_text_sizes():
+    r = run("1:2", client=FakeClient(freeform_file()))
+    from backend.elementor.generator import _eid
+    pages = ElementorGenerator(PROFILE).generate_pages(r.ir)
+    els = {e["id"]: e for p in pages for e in _flat(p.elements)}
+    phone_only = [e for e in els.values() if any(k.endswith("_mobile") and not k.startswith("typography_") for k in e["settings"])]
+    assert phone_only
+    for e in phone_only:
+        st = e["settings"]
+        for k in st:
+            if k.endswith("_mobile") and not k.startswith(("typography_", "_f2e", "hide_")):
+                assert k[:-7] + "_tablet" in st, k                                   # same layout on tablets
+        if "hide_mobile" in st: assert st["hide_tablet"] == "hidden-tablet"
+    h = els[_eid(by_fid(r)["t1"].id)]["settings"]
+    assert h["typography_font_size_tablet"]["size"] > h["typography_font_size_mobile"]["size"]   # bigger text on tablets
+
+def test_centred_headings_stay_centred_and_corner_icons_stay_small_on_phones():
+    f = {"name": "C", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 900), "fills": [], "children": [
+             text("h", "Our Core Capabilities", 556, 100, 809, 90, size=80),          # box centred on the page
+             text("l", "Featured Case Studies", 165, 300, 867, 90, size=80),          # left side of the page
+             {"id": "ic", "type": "RECTANGLE", "name": "icon", "absoluteBoundingBox": BB(1754, 600, 181, 168),
+              "fills": [{"type": "IMAGE", "imageRef": "ref_photo"}]}]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    assert m["h"].text.align_mobile == "center" and m["l"].text.align_mobile is None
+    ic = m["ic"]
+    assert ic.align_mobile == "end" and ic.responsive[0].box.width == 96             # small, stays at the right edge
+    s = _settings(r, "ic")
+    assert s["_flex_align_self_mobile"] == "flex-end" and s["_flex_align_self_tablet"] == "flex-end"
+    assert s["_element_custom_width_mobile"]["size"] == 96

@@ -116,6 +116,7 @@ class Text(BaseModel):
     one_line: bool = False    # ticker/marquee row: never wraps, its row is clipped at the screen edge instead
     counter: Optional[Counter] = None   # statistic that counts up (animations on)
     typing: Optional[str] = Field(None, max_length=80)   # end of the text that types itself out, looping
+    links: list["EmbedLink"] = []   # desktop menu text: each label becomes a link (same text, same place)
     auto_width: bool = False  # Figma "auto width": one line that grows; don't force a width on it
     align_mobile: Optional[Literal["left", "center", "right", "justify"]] = None
     runs: list[TextRun] = []          # words with their own colour/weight/size
@@ -165,6 +166,7 @@ class Node(BaseModel):
     place: Optional[Place] = None
     mobile_backdrop: Optional["MobileBackdrop"] = None
     embed: Optional[Embed] = None
+    align_mobile: Optional[Literal["start", "end"]] = None   # phones/tablets: side of the screen it keeps (corner decorations)
     confidence: float = Field(1.0, ge=0, le=1)
     warnings: list[Warning_] = []
     source: dict[str, Any] = Field(default_factory=dict, description="raw Figma node kept for traceability")
@@ -214,3 +216,4 @@ class DesignIR(BaseModel):
 
     def children(self, parent_id: Optional[str]) -> list[Node]:
         return [n for n in self.nodes if n.parent_id == parent_id]
+

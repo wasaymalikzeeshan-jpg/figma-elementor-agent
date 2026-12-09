@@ -145,6 +145,10 @@ class PreviewRenderer:
             if re.fullmatch(r"[A-Za-z0-9_.\-]+", name): return "assets/" + name
         return ""
 
+    def _hide_desktop(self, cls: str, s: dict):
+        """Elementor's 'hide on desktop' (screens wider than the tablet breakpoint)."""
+        if s.get("hide_desktop") == "hidden-desktop": self.css.setdefault("desktop", []).append(f".{cls}{{display:none!important}}")
+
     def _rule(self, bp: str, cls: str, decls: list[str]):
         if decls: self.css.setdefault(bp, []).append(f".{cls}{{{';'.join(decls)}}}")
 
@@ -177,12 +181,13 @@ class PreviewRenderer:
             if s.get(f"_element_width_{bp}") == "auto": d += ["width:auto", "max-width:none", "flex:0 0 auto", "white-space:nowrap"]
             if s.get(f"align_{bp}") in _ALIGN: d.append(f"text-align:{s[f'align_{bp}']}")
             if isinstance(s.get("image"), dict) and (v := _px(s.get(f"width_{bp}"))): d.append(f"width:{v}")
-            if isinstance(s.get("image"), dict) and isinstance(s.get(f"height_{bp}"), dict) and s[f"height_{bp}"].get("size") == "":
+            if isinstance(s.get("image"), dict) and isinstance(s.get(f"height_{bp}"), dict) and s[f"height_{bp}"].get("size") in ("", "auto"):
                 d.append("height:auto")
             if (v := _len(s.get(f"_element_custom_width_{bp}"))): d.append(f"width:{v}")
             if (v := _sides(s.get(f"_margin_{bp}"))): d.append(f"margin:{v}")
             if (v := _sides(s.get(f"_padding_{bp}"))): d.append(f"padding:{v}")
             if s.get(f"hide_{bp}") == f"hidden-{bp}": d.append("display:none!important")
+            if s.get(f"_flex_align_self_{bp}") in ("flex-start", "flex-end", "center"): d.append(f"align-self:{s[f'_flex_align_self_{bp}']}")
             if (v := _fs(s.get(f"typography_font_size_{bp}"))): d.append(f"font-size:{v}")
             if (v := _lh(s.get(f"typography_line_height_{bp}"))): d.append(f"line-height:{v}")
             self._rule(bp, cls, d)
@@ -197,6 +202,7 @@ class PreviewRenderer:
         self.issues.append(f"{eid}: unknown elType"); return ""
 
     def _container(self, e, cls, s) -> str:
+        self._hide_desktop(cls, s)
         for bp, _ in BREAKPOINTS:
             sfx = f"_{bp}" if bp else ""
             d = []
@@ -240,6 +246,7 @@ class PreviewRenderer:
 
     def _widget(self, e, cls, s) -> str:
         wt = e.get("widgetType")
+        self._hide_desktop(cls, s)
         self._responsive_typo(cls, s)
         if wt == "heading":
             tag = s.get("header_size") if s.get("header_size") in _HEADINGS else "h2"
@@ -316,10 +323,11 @@ class PreviewRenderer:
     def render_page(self, title: str, elements: list[dict]) -> str:
         self.css = {}; self.issues = []; self.fonts = {}
         body = "".join(self._el(e) for e in elements if isinstance(e, dict))
-        parts = ["*{box-sizing:border-box}body{margin:0}.e-container>.e-container{min-width:0}.e-text p,.e-text ul{margin:0}.e-text ul{padding-left:1.5em}"]
+        parts = ["*{box-sizing:border-box}body{margin:0;overflow-wrap:break-word}.e-container>.e-container{min-width:0}.e-text p,.e-text ul{margin:0}.e-text ul{padding-left:1.5em}"]
         for bp, maxw in BREAKPOINTS:
             rules = self.css.get(bp, [])
             if rules: parts.append("".join(rules) if maxw is None else f"@media (max-width:{maxw}px){{{''.join(rules)}}}")
+        if self.css.get("desktop"): parts.append(f"@media (min-width:{BREAKPOINTS[1][1] + 1}px){{{''.join(self.css['desktop'])}}}")
         return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
                 '<meta name="robots" content="noindex,nofollow">'

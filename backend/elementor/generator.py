@@ -4,7 +4,7 @@ Both the preview renderer and the export package consume the output of this modu
 Native widgets only; anything uncertain becomes an explicit warning.
 """
 from __future__ import annotations
-import base64, hashlib, html, re
+import base64, copy, hashlib, html, re
 from dataclasses import dataclass, field
 from backend.design_ir.schema import DesignIR, Layout, Node, NodeType
 from . import embeds
@@ -58,9 +58,31 @@ def _nbsp_text(h: str) -> str:
 def _html_text(s: str) -> str: return _spaces(html.escape(s.rstrip(" "), quote=False)).replace("\n", "<br>")
 
 
+def _tablet_from_phone(s: dict):
+    """Tablets use the stacked phone layout: a free-form desktop design shrunk to tablet width leaves columns too
+    narrow for the text. Every phone layout setting also applies to tablets unless a tablet value exists; font
+    sizes keep their own (larger) tablet values."""
+    for k in [k for k in s if k.endswith("_mobile")]:
+        if k.startswith(("typography_", "_f2e")): continue
+        if k == "hide_mobile": s.setdefault("hide_tablet", "hidden-tablet"); continue
+        s.setdefault(k[:-len("_mobile")] + "_tablet", copy.deepcopy(s[k]))
+
+
+def _link_ranges(tx) -> list[tuple[int, int, str]]:
+    """Where each menu label sits in the text (in order), with its link."""
+    out, pos = [], 0
+    for l in getattr(tx, "links", None) or []:
+        i = tx.content.find(l.label, pos)
+        if i < 0: continue
+        out.append((i, i + len(l.label), embeds.safe_href(l.href))); pos = i + len(l.label)
+    return out
+
+
 def _span_html(tx, a: int, b: int) -> str:
-    """Characters a..b of the text, with Figma's coloured / bold words as <span style=...>."""
-    cuts = sorted({a, b} | {x for r in tx.runs for x in (r.start, r.end) if a < x < b})
+    """Characters a..b of the text, with Figma's coloured / bold words as <span style=...> and menu words as links."""
+    links = _link_ranges(tx)
+    cuts = sorted({a, b} | {x for r in tx.runs for x in (r.start, r.end) if a < x < b}
+                  | {x for (i, j, _) in links for x in (i, j) if a < x < b})
     out = []
     for i, j in zip(cuts, cuts[1:]):
         chunk = _spaces(html.escape(tx.content[i:j], quote=False))
@@ -69,6 +91,8 @@ def _span_html(tx, a: int, b: int) -> str:
             st = ";".join(x for x in (f"color:{r.color}" if r.color else "", f"font-weight:{r.weight}" if r.weight else "",
                                       f"font-size:{r.size:g}px" if r.size else "") if x)
             chunk = f'<span style="{st}">{chunk}</span>'
+        ln = next((h for (x, y, h) in links if x <= i and j <= y), None)
+        if ln: chunk = f'<a href="{html.escape(ln, quote=True)}" style="color:inherit;text-decoration:none">{chunk}</a>'
         out.append(chunk)
     return "".join(out)
 
@@ -150,6 +174,11 @@ class ElementorGenerator:
         return [self._node(ir, n) for n in ir.nodes if n.parent_id is None]
 
     def _node(self, ir: DesignIR, n: Node) -> dict:
+        el = self._make(ir, n)
+        _tablet_from_phone(el["settings"])
+        return el
+
+    def _make(self, ir: DesignIR, n: Node) -> dict:
         eid = _eid(n.id); self.id_map[eid] = n.id; self._current = n; self._ir = ir
         t = n.type
         if t == NodeType.EMBED: return self._embed(n, eid)
@@ -173,17 +202,25 @@ class ElementorGenerator:
             return self.asset_urls.get(aid, "")
         s = {"html": embeds.render(e, src), "_f2e_embed": e.model_dump(mode="json"),
              "_f2e_src": {it.asset_ref: self.asset_urls.get(it.asset_ref, "") for it in e.items if it.asset_ref}}
-        if e.kind == "menu": s.update(hide_desktop="hidden-desktop", hide_tablet="hidden-tablet")
+        if e.kind == "menu": s.update(hide_desktop="hidden-desktop")   # desktop keeps its normal menu
         if e.kind == "style": s.update(hide_desktop="hidden-desktop", hide_tablet="hidden-tablet", hide_mobile="hidden-mobile")
         w = self._widget(eid, "html", s)
         if e.kind == "menu":   # phones: just the button, at the end of the header row
-            w["settings"].update(_element_custom_width_mobile=_dim(44), _flex_size_mobile="none",
+            w["settings"].update(_element_custom_width_mobile=_dim(44), _element_custom_width_tablet=_dim(44), _flex_size_mobile="none",
                                  _margin_mobile={"unit": "px", "top": "0", "right": "0", "bottom": "0", "left": "0", "isLinked": False})
             w["settings"].setdefault("_element_width", "initial")
         if e.kind == "marquee":   # spans the whole row; never squeezed
             w["settings"].update(_element_width="initial", _element_custom_width=_dim(100, "%"), _flex_size="none")
             w["settings"].pop("_element_custom_width_mobile", None)
         return w
+
+    def _card_scale(self, n: Node) -> float:
+        by = self._by_id(self._ir); par = by.get(n.parent_id); gp = par and by.get(par.parent_id)
+        def drawn(x: Node) -> bool:
+            return x.type == NodeType.CONTAINER and any(f.kind == "image" and (f.asset_ref or "").startswith("gfx-") for f in x.style.fills)
+        group = [x for x in self._ir.nodes if drawn(x) and (x.parent_id == n.parent_id or (gp and by.get(x.parent_id) and by[x.parent_id].parent_id == gp.id))]
+        widest = max([x.box.width for x in group] + [n.box.width])
+        return min(1.0, 358 / widest)
 
     def _counter(self, n: Node, eid: str) -> dict:
         """Statistic -> Elementor's free Counter widget: counts up from 0 over 2 s when scrolled into view."""
@@ -332,7 +369,10 @@ class ElementorGenerator:
             self._place(settings, n, False)
             if wtype == "image":   # Figma "Fill": the image takes the frame's exact size and is cropped, never stretched
                 settings["height"] = _dim(n.box.height); settings["object-fit"] = "cover"
-                settings["height_tablet"] = {"unit": "px", "size": "", "sizes": []}; settings["height_mobile"] = {"unit": "px", "size": "", "sizes": []}
+                # tablets/phones: natural proportions (a blank value would inherit the desktop height and squeeze it)
+                auto = {"unit": "custom", "size": "auto", "sizes": []}
+                settings["height_tablet"] = dict(auto); settings["height_mobile"] = dict(auto)
+            if n.align_mobile: settings["_flex_align_self_mobile"] = {"start": "flex-start", "end": "flex-end"}[n.align_mobile]
             if wtype == "image" and n.place is not None:
                 settings["width"] = _dim(100, "%")   # image fills its (exactly sized) widget box
                 for o in n.responsive:
@@ -416,7 +456,9 @@ class ElementorGenerator:
         for bp in n.hide_on: s[f"hide_{bp}"] = f"hidden-{bp}"
         if n.place is not None: s.pop("width", None); self._place(s, n, True)
         img = next((f for f in n.style.fills if f.kind == "image" and f.asset_ref), None)
-        if img and img.asset_ref.startswith("gfx-") and n.box.width <= 360 and s.get("background_image"):
-            s["width_mobile"] = _dim(n.box.width)   # drawn card shape: keep its Figma size on phones so the text stays inside it
+        if img and img.asset_ref.startswith("gfx-") and s.get("background_image"):
+            # drawn card shape: keeps its proportions on phones so the text stays inside it; cards of the same row
+            # (e.g. steps 1-4) shrink by the same factor so they all look the same size
+            s["width_mobile"] = _dim(round(n.box.width * self._card_scale(n), 1))
         kids = [self._node(ir, c) for c in ir.children(n.id)]
         return {"id": eid, "elType": "container", "isInner": n.parent_id is not None, "settings": s, "elements": kids}

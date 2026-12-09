@@ -92,7 +92,7 @@
     var sw = doc.documentElement.scrollWidth;
     if (sw > width + 1) add("error", "horizontal_scroll", null, "Page is " + sw + "px wide on a " + width + "px screen (sideways scrolling).");
 
-    var texts = Array.prototype.filter.call(doc.querySelectorAll("h1,h2,h3,h4,h5,h6,.e-text,.e-button,.f2e-menu summary"), function (e) { return shown(win, e); });
+    var texts = Array.prototype.filter.call(doc.querySelectorAll("h1,h2,h3,h4,h5,h6,.e-text,.e-button,.e-counter,.f2e-menu summary,.elementor-widget-text-editor,.elementor-counter"), function (e) { return shown(win, e); });
     var media = Array.prototype.filter.call(doc.querySelectorAll("img"), function (e) {
       return shown(win, e) && !e.closest(".f2e-mq");   // ticker pictures scroll off the edge on purpose
     });
@@ -103,6 +103,20 @@
       if (v.r > width + 1 || v.l < -1) add("error", "off_screen", el, "Sticks out of the screen by " + Math.round(Math.max(v.r - width, -v.l)) + "px.");
       else if (r.width > 0 && (v.r - v.l) < r.width * 0.5 && width < 1281)
         add("warning", "cropped", el, "More than half of it is cropped by its section on a " + width + "px screen.");
+    });
+
+    // a word split over two lines (its column is narrower than the word): "Conversio / n"
+    texts.slice(0, 400).forEach(function (el) {
+      var walker = doc.createTreeWalker(el, 4), node, broken = null;
+      while (!broken && (node = walker.nextNode())) {
+        var re = /[^\s\u00a0\-\u2010-\u2014\/]{4,}/g, m;   // hyphens and slashes are normal break points
+        while ((m = re.exec(node.data))) {
+          var rg = doc.createRange(); rg.setStart(node, m.index); rg.setEnd(node, m.index + m[0].length);
+          var tops = Array.prototype.map.call(rg.getClientRects(), function (r) { return Math.round(r.top); });
+          if (tops.length > 1 && Math.max.apply(null, tops) - Math.min.apply(null, tops) > 4) { broken = m[0]; break; }
+        }
+      }
+      if (broken) add("error", "word_break", el, "The word \u201c" + broken.slice(0, 30) + "\u201d is split over two lines (column too narrow).");
     });
 
     // text overflowing its own box (cut-off text)
