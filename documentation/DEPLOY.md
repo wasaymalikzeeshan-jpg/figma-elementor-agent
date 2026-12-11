@@ -77,6 +77,12 @@ Install → Activate).
    downloading, because a sleeping free server forgets its files.
 3. **Pages → Add New** → **Edit with Elementor** → folder icon → **My Templates** → **Insert** → **Publish**.
 
+4. **If your design has a form:** the ZIP also contains `figma-elementor-forms.zip`. Install it once:
+   **Plugins → Add New Plugin → Upload Plugin** → choose `figma-elementor-forms.zip` → **Install Now** →
+   **Activate**. Form messages are then e-mailed to your administration e-mail (change it under
+   **Settings → General → Form submissions e-mail**). Send one test message from the published page; if it
+   does not arrive, your host blocks PHP e-mail, so install an SMTP plugin such as "WP Mail SMTP".
+
 If an image shows as a grey placeholder, convert again, download a fresh ZIP and import again.
 
 The first visit after a quiet period can take up to about a minute, because free Render servers go to
@@ -95,5 +101,5 @@ Render rebuilds automatically.
   browser" stores it only in your own browser.
 - **Best results:** build your Figma frames with **Auto Layout**. Frames without it are stacked by
   position, and the dashboard tells you which ones.
-- **Not done yet:** the Elementor ZIP has not been imported into a real Elementor site. Test that on any
-  WordPress + Elementor install before relying on it.
+- **Tested on real Elementor:** the ZIP is checked by importing it into WordPress + Elementor 4.5 (see
+  `tests/wordpress`). Still look over each page once before publishing.

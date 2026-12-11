@@ -58,9 +58,39 @@ class MarqueeItem(BaseModel):
     w: float = Field(0, ge=0); h: float = Field(0, ge=0)
 
 
+class FormField(BaseModel):
+    """One input of a form drawn in Figma (an icon, a placeholder text and an underline or a box)."""
+    label: str = Field(min_length=1, max_length=60)
+    kind: Literal["text", "email", "tel", "textarea"] = "text"
+    required: bool = False
+    icon: Optional[str] = None          # asset_ref of the icon drawn in the field
+    icon_x: float = Field(0, ge=0, le=400); icon_w: float = Field(0, ge=0, le=80)
+    text_x: float = Field(0, ge=0, le=400)   # where the placeholder text starts inside the field
+    h: float = Field(48, ge=20, le=400)      # field height
+
+
+class FormButton(BaseModel):
+    text: str = Field(min_length=1, max_length=60)
+    bg: str = Field("#000000", pattern=HEX6)
+    color: str = Field("#ffffff", pattern=HEX6)
+    font_size: float = Field(18, gt=0, le=80)
+    font_weight: int = Field(500, ge=100, le=900)
+    h: float = Field(48, ge=24, le=200)
+    radius: float = Field(0, ge=0, le=200)
+
+
 class Embed(BaseModel):
-    """menu: hamburger menu for phones. marquee: endless scrolling ticker line. style: shared CSS (typing effect)."""
-    kind: Literal["menu", "marquee", "style"]
+    """menu: hamburger menu for phones. marquee: endless scrolling ticker line. style: shared CSS (typing effect).
+    form: a working form (validation, sending through the WordPress plugin, success / error messages)."""
+    kind: Literal["menu", "marquee", "style", "form"]
+    fields: list[FormField] = Field([], max_length=12)
+    button: Optional[FormButton] = None
+    line: Optional[str] = Field(None, pattern=HEX6)        # underline under each field
+    box: Optional[str] = Field(None, pattern=HEX6)         # field background (boxed fields)
+    border: Optional[str] = Field(None, pattern=HEX6)      # field border (boxed fields)
+    field_radius: float = Field(0, ge=0, le=100)
+    field_gap: float = Field(16, ge=0, le=200)              # space between fields
+    button_gap: float = Field(16, ge=0, le=200)             # space above the button
     links: list[EmbedLink] = []
     color: str = Field("#ffffff", pattern=HEX6)
     panel: str = Field("#111111", pattern=HEX6)
@@ -137,6 +167,15 @@ class Warning_(BaseModel):
     code: str; message: str
 
 
+class Decor(BaseModel):
+    """A faint full-size decoration (clouds, glows, light beams) drawn behind a section's content at its Figma
+    spot: x and w as % of the section's width, y in px from the section's top (or bottom, for layers in its lower half)."""
+    x: float
+    w: float = Field(gt=0, le=400)
+    y: float
+    bottom: bool = False
+
+
 class Place(BaseModel):
     """Exact spot of a layer inside a free-form (no Auto Layout) parent, as % of the parent's width, so the
     desktop layout matches Figma at the design width and scales proportionally on smaller screens."""
@@ -166,6 +205,8 @@ class Node(BaseModel):
     hide_on: list[Literal["tablet", "mobile"]] = []
     place: Optional[Place] = None
     mobile_backdrop: Optional["MobileBackdrop"] = None
+    decor: Optional[Decor] = None      # drawn behind the parent's content, positioned absolutely
+    clip: bool = False                 # container cuts off what sticks out (a decoration running past its edge)
     max_w: Optional[float] = None   # phones/tablets: never wider than this (px) - a card-sized group of overlapping layers
     embed: Optional[Embed] = None
     mobile_share: Optional[float] = Field(None, gt=0, le=100)   # phones/tablets: % of its row's width (logo rows)

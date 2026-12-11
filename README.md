@@ -8,7 +8,7 @@ Preview and export are built from the same stored `document.json`; a test assert
 **Put it online:** see [documentation/DEPLOY.md](documentation/DEPLOY.md) (GitHub + Render, free).
 **Run on Windows:** double-click `start-windows.bat`, then open http://127.0.0.1:8000/ (app key: `local-dev-only-please-change`).
 
-## Verified (`python -m pytest tests`: 114 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
+## Verified (`python -m pytest tests`: 118 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
 - **Web dashboard** at `/`: app key, Figma link + token, Convert, Desktop/Tablet/Mobile preview, page switcher,
   conversion notes, Elementor ZIP download, recent previews, demo button that needs no Figma
 - **Check accuracy** (dashboard button, `backend/api/qa.js`): measures every text/image/button against its Figma
@@ -34,7 +34,15 @@ Preview and export are built from the same stored `document.json`; a test assert
   centred headings stay centred
 - **Check accuracy** also flags words split over two lines
 - **Sliders:** a card Figma shows only the edge of at the page edge (e.g. case study 2) is kept whole; its row
-  scrolls sideways card by card (swipe / trackpad), no scrollbar
+  scrolls sideways card by card: swipe on phones (each card 88% wide, the next one peeks in), trackpad or mouse
+  drag on desktop, no scrollbar
+- **Working forms (free Elementor):** a form drawn in Figma (fields with an icon, a placeholder such as "Email
+  address" and an underline or box, then a button) becomes a real form in the same spot and look: required name and
+  email, email/phone checks, "Sending..." state, success and error messages, spam trap. Submissions are e-mailed by
+  the small plugin `figma-elementor-forms.zip` that comes inside the Elementor ZIP (install once; Settings >
+  General > "Form submissions e-mail" sets the address; 10 messages per visitor per hour)
+- **Faint decorations kept:** large faint layers such as clouds or light beams (opacity under 35%) are drawn by
+  Figma and placed behind their section's content at their Figma spot (they used to be left out)
 - **Phones, spacing:** full-width sections with a background reach the screen edges; a section's top padding and
   its first layer's margin no longer stack up (logo near the top); badge/logo rows stay one tidy line; card-sized
   groups of overlapping layers (step icon on a card's border) keep their Figma arrangement, scaled with the screen

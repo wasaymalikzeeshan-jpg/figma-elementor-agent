@@ -241,6 +241,7 @@ class PreviewRenderer:
                 if (v := _px(s.get("min_height"))): d.append(f"min-height:{v}")
                 if s.get("overflow") == "hidden": d.append("overflow:hidden")
                 if s.get("overflow") == "auto": d.append("overflow-x:auto")
+                if s.get("z_index") == 0: d += ["position:relative", "z-index:0"]
                 if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
             if (v := _sides(s.get("padding" + sfx))): d.append(f"padding:{v}")
             if bp and (v := _px(s.get("min_height" + sfx)) or _calc(s.get("min_height" + sfx))): d.append(f"min-height:{v}")
@@ -301,6 +302,14 @@ class PreviewRenderer:
                 self.issues.append(f"{e.get('id')}: image has no resolvable asset")
                 self._rule("", cls, [f"width:{w}", "min-height:80px", "border:2px dashed #c00", "max-width:100%"])
                 return f'<div class="{cls} e-missing-image" role="img" aria-label="missing image"></div>'
+            if s.get("_position") == "absolute":   # the converter's faint decoration behind a section's content
+                yk = "_offset_y_end" if s.get("_offset_orientation_v") == "end" else "_offset_y"
+                x, y = _n((s.get("_offset_x") or {}).get("size")), _n((s.get(yk) or {}).get("size"))
+                if x is not None and y is not None and s.get("_offset_orientation_v") in ("start", "end"):
+                    side = "bottom" if s["_offset_orientation_v"] == "end" else "top"
+                    self._rule("", cls, ["position:absolute", f"left:{x:g}%", f"{side}:{y:g}px", f"width:{w}", "max-width:none",
+                                         "height:auto", "display:block", "z-index:-1", "pointer-events:none"])
+                    return f'<img class="{cls} f2e-decor" src="{html.escape(src, quote=True)}" alt="">'
             h = _px(s.get("height"))
             fit = "object-fit:cover" if s.get("object-fit") == "cover" else ""
             self._rule("", cls, [x for x in [f"width:{w}", "max-width:100%", f"height:{h}" if h else "height:auto", fit, "display:block",

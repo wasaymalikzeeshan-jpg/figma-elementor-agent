@@ -200,8 +200,8 @@ class ElementorGenerator:
                 kind = "png" if data[:4] == b"\x89PNG" else "jpeg"
                 return f"data:image/{kind};base64," + base64.b64encode(data).decode()
             return self.asset_urls.get(aid, "")
-        s = {"html": embeds.render(e, src), "_f2e_embed": e.model_dump(mode="json"),
-             "_f2e_src": {it.asset_ref: self.asset_urls.get(it.asset_ref, "") for it in e.items if it.asset_ref}}
+        s = {"html": embeds.render(e, src, scripts=True), "_f2e_embed": e.model_dump(mode="json"),
+             "_f2e_src": {a: self.asset_urls.get(a, "") for a in [it.asset_ref for it in e.items] + [f.icon for f in e.fields] if a}}
         if e.kind == "menu": s.update(hide_desktop="hidden-desktop")   # desktop keeps its normal menu
         if e.kind == "style": s.update(hide_desktop="hidden-desktop", hide_tablet="hidden-tablet", hide_mobile="hidden-mobile")
         w = self._widget(eid, "html", s)
@@ -209,6 +209,10 @@ class ElementorGenerator:
             w["settings"].update(_element_custom_width_mobile=_dim(44), _element_custom_width_tablet=_dim(44), _flex_size_mobile="none",
                                  _margin_mobile={"unit": "px", "top": "0", "right": "0", "bottom": "0", "left": "0", "isLinked": False})
             w["settings"].setdefault("_element_width", "initial")
+        if e.kind == "form":   # full width of its spot; phones: the whole column
+            w["settings"].setdefault("_element_width", "initial")
+            w["settings"]["_element_custom_width_mobile"] = _dim(100, "%")
+            w["settings"].pop("_flex_size_mobile", None)
         if e.kind == "marquee":   # spans the whole row; never squeezed
             w["settings"].update(_element_width="initial", _element_custom_width=_dim(100, "%"), _flex_size="none")
             w["settings"].pop("_element_custom_width_mobile", None)
@@ -366,7 +370,7 @@ class ElementorGenerator:
             if not n.text.one_line: s["_element_custom_width_mobile"] = _dim(100, "%")
         if container:
             s["width"] = _dim(p.w, "%"); s.setdefault("width_mobile", _dim(100, "%"))
-            if par is not None and par.slider: s["_flex_size"] = "none"; s["_flex_size_mobile"] = "shrink"   # slides keep their width
+            if par is not None and par.slider: s["_flex_size"] = "none"; s["_flex_size_mobile"] = "none"   # slides keep their width (swiped through)
         elif not auto and p.w > 0:
             s["_element_width"] = "initial"; s["_element_custom_width"] = _dim(p.w, "%")
             if n.type == NodeType.IMAGE: s["_element_custom_width_mobile"] = _dim(n.box.width)
@@ -404,6 +408,13 @@ class ElementorGenerator:
                 for o in n.responsive:
                     if o.box: settings["_element_custom_width_" + o.breakpoint] = _dim(o.box.width)
             if n.mobile_share: settings["_element_custom_width_mobile"] = _dim(n.mobile_share, "%")
+            if wtype == "image" and n.decor:   # faint decoration behind the section's content, at its Figma spot
+                d = n.decor
+                for k in [k for k in settings if k.startswith(("height", "_element_custom_width_", "_margin"))]: del settings[k]
+                settings.update({"_position": "absolute", "_offset_orientation_h": "start", "_offset_x": _dim(d.x, "%"),
+                                 "_offset_orientation_v": "end" if d.bottom else "start", ("_offset_y_end" if d.bottom else "_offset_y"): _dim(d.y),
+                                 "_element_width": "initial", "_element_custom_width": _dim(d.w, "%"), "width": _dim(100, "%"),
+                                 "_z_index": -1, "_css_classes": "f2e-img f2e-decor"})
             if wtype == "button" and n.place is not None:   # Figma button box: full widget width, height via padding
                 fs = n.text.font_size if n.text else 16
                 v = max(0.0, round((n.box.height - fs * 1.2) / 2, 1))
@@ -441,6 +452,9 @@ class ElementorGenerator:
         if L.mode == "flex": s.setdefault("flex_wrap_mobile", s.get("flex_wrap", "nowrap"))
         if n.mobile_share: s["width_mobile"] = _dim(n.mobile_share, "%")
         if n.max_w: s["width_mobile"] = {"unit": "custom", "size": f"min(100%, {n.max_w:g}px)", "sizes": []}
+        if any(m.decor and m.parent_id == n.id for m in ir.nodes):
+            s["z_index"] = 0   # own layer: its decorations (z-index -1) sit above its background, below its content
+            if n.clip: s["overflow"] = "hidden"
         if n.slider:   # the cards past the page edge are reached by scrolling the row (swipe / trackpad), card by card
             s["overflow"] = "auto"; s["css_classes"] = "f2e-slider"
         if n.confidence < 0.7: self._warn(n, "low_confidence", f"confidence={n.confidence}")
@@ -461,6 +475,8 @@ class ElementorGenerator:
                 fit = "contain" if img.asset_ref.startswith("gfx-") else "cover"   # drawn shapes: never crop
                 s["background_size"] = fit; s["background_position"] = "center center"; s["background_repeat"] = "no-repeat"
                 s["min_height"] = _dim(n.box.height)
+                if fit == "cover" and ir.children(n.id):   # phones/tablets: a photo section is as tall as its stacked content
+                    s["min_height_mobile"] = _dim(0)
             else: self._warn(n, "asset_unresolved", f"no file for background image {img.asset_ref!r}")
         if (mb := n.mobile_backdrop):   # phones: picture kept behind the stacked text, faded into the section colour
             s["background_background"] = "classic"

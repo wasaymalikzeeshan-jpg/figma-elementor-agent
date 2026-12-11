@@ -352,7 +352,8 @@ def test_freeform_page_like_a_real_design(tmp_path):
     assert m["t1"].parent_id == m["t2"].parent_id == m["badge"].parent_id == col.id       # ...holds headline, text, badges
     assert m["f1"].parent_id == m["form:stack"].id                                        # form content inside the form box
     assert m["lbl"].text.content == "Full Name" and m["lbl"].text.auto_width              # text case + auto width
-    assert "glow" not in m and "decorative_skipped" in codes                              # faint glow ignored
+    g = m["glow"]                                                                        # big faint glow: kept behind its section,
+    assert g.decor is not None and g.place is None and "decoration_kept" in codes       # never part of the layout flow
     assert "offcard" not in m and "off_canvas" in codes                                   # slider card off the page ignored
     card = m["card:stack"]
     assert m["st"].parent_id == card.id and m["sd"].parent_id == card.id                  # text shows through drawn card
@@ -881,3 +882,93 @@ def test_badge_row_stays_one_tidy_line_on_phones():
     row = m["b0"].parent_id
     lay = next(o.layout for o in next(n for n in r.ir.nodes if n.id == row).responsive if o.layout)
     assert lay.padding[1] == lay.padding[3] == 0 and lay.wrap                     # its section already has the 16px sides
+
+
+def _form_file():
+    W = RGB(1, 1, 1)
+    def fld(i, label, y):
+        return {"id": f"g{i}", "type": "GROUP", "name": f"Group {i}", "absoluteBoundingBox": BB(1305, y, 426, 51), "children": [
+            {"id": f"ic{i}", "type": "RECTANGLE", "name": "icon", "absoluteBoundingBox": BB(1321, y + 8, 24, 24),
+             "fills": [{"type": "IMAGE", "imageRef": f"ref_ic{i}"}]},
+            text(f"l{i}", label, 1360, y, 140, 40, size=20, color=W),
+            {"id": f"ln{i}", "type": "LINE", "name": "Line", "absoluteBoundingBox": BB(1305, y + 51, 426, 0), "strokeWeight": 1,
+             "strokes": [{"type": "SOLID", "color": W}]}]}
+    card = {"id": "card", "type": "FRAME", "name": "Form card", "absoluteBoundingBox": BB(1277, 327, 481, 537),
+            "fills": [{"type": "SOLID", "color": RGB(0.1, 0.1, 0.1)}], "children": [
+                text("h", "Is your budget wasted?", 1302, 355, 432, 110, size=50, weight=700, color=W),
+                fld(1, "Full name", 531), fld(2, "Email address", 611), fld(3, "Phone number", 691),
+                {"id": "btn", "type": "GROUP", "name": "Button", "absoluteBoundingBox": BB(1305, 768, 426, 63), "children": [
+                    {"id": "bg", "type": "RECTANGLE", "name": "bg", "absoluteBoundingBox": BB(1305, 768, 426, 63),
+                     "fills": [{"type": "SOLID", "color": RGB(0.68, 0, 0)}]},
+                    text("bt", "Get Free Growth Audit", 1380, 782, 280, 32, size=25, color=W, align="CENTER")]}]}
+    return {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+            "absoluteBoundingBox": BB(0, 0, 1920, 1000), "fills": [], "children": [card]}}
+
+def test_drawn_form_becomes_a_working_form_that_emails_through_the_plugin(tmp_path):
+    r = run("1:2", client=FakeClient(_form_file())); m = by_fid(r)
+    form = next(n for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "form")
+    e = form.embed
+    assert [(f.label, f.kind, f.required) for f in e.fields] == [("Full name", "text", True), ("Email address", "email", True),
+                                                               ("Phone number", "tel", False)]
+    assert e.button.text == "Get Free Growth Audit" and e.button.h == 63 and e.line == "#FFFFFF"
+    assert e.fields[0].icon and e.fields[0].text_x == 55 and e.field_gap == 29 and e.button_gap == 26
+    assert (form.box.x, form.box.y, form.box.width, form.box.height) == (1305, 531, 426, 300)   # same spot as in Figma
+    assert "l1" not in m and "bt" not in m and m["h"].text.content.startswith("Is your")      # drawn layers replaced; heading kept
+    assert any(w["code"] == "form_added" for w in r.warnings)
+    h = _settings(r, None, form.id)["html"]
+    assert '<form class="f2e-form"' in h and 'type="email"' in h and 'required' in h and "<script>" in h
+    assert "f2e/v1/form" in h and 'class="f2e-hp"' in h                                     # plugin endpoint + spam trap
+    # preview: same form, never a script
+    from backend.preview.renderer import PreviewRenderer
+    from backend.elementor.generator import ElementorGenerator
+    pages = ElementorGenerator(PROFILE, {a.id: "https://x.test/" + a.id + ".png" for a in r.ir.assets}).generate_pages(r.ir)
+    page = PreviewRenderer({}, "https://x.test/").render_page("t", pages[0].elements)
+    assert '<form class="f2e-form"' in page and "<script" not in page
+
+def test_export_ships_the_forms_plugin_and_steps_when_the_design_has_a_form():
+    import io, zipfile
+    from backend.elementor.export import build_package
+    from backend.elementor.generator import ElementorGenerator
+    r = run("1:2", client=FakeClient(_form_file()))
+    pages = ElementorGenerator(PROFILE, {a.id: "https://x.test/" + a.id + ".png" for a in r.ir.assets}).generate_pages(r.ir)
+    z = zipfile.ZipFile(io.BytesIO(build_package(pages, {}, [], PROFILE, "T", media_base="https://x.test/")))
+    assert "figma-elementor-forms.zip" in z.namelist() and "## Forms" in z.read("IMPORT.md").decode()
+    p = zipfile.ZipFile(io.BytesIO(z.read("figma-elementor-forms.zip")))
+    php = p.read("figma-elementor-forms/figma-elementor-forms.php").decode()
+    assert "Plugin Name:" in php and "register_rest_route( 'f2e/v1', '/form'" in php and "wp_mail(" in php
+    assert "is_email" in php and "set_transient" in php                                     # checked and rate-limited
+    r2 = run("1:2", client=FakeClient(freeform_file()))                                      # no form: no plugin
+    pages2 = ElementorGenerator(PROFILE, {}).generate_pages(r2.ir)
+    z2 = zipfile.ZipFile(io.BytesIO(build_package(pages2, {}, [], PROFILE, "T", media_base="https://x.test/")))
+    assert "figma-elementor-forms.zip" not in z2.namelist()
+
+def test_faint_full_width_decoration_sits_behind_its_section(tmp_path):
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 1600), "fills": [], "children": [
+             {"id": "sec", "type": "FRAME", "name": "Section", "absoluteBoundingBox": BB(0, 0, 1920, 1250),
+              "fills": [{"type": "SOLID", "color": RGB(0.5, 0, 0)}], "children": [
+                  text("t", "Our Core Capabilities", 556, 70, 809, 90, size=72),
+                  {"id": "clouds", "type": "GROUP", "name": "Clouds", "opacity": 0.2, "absoluteBoundingBox": BB(0, 820, 1920, 528),
+                   "children": [{"id": "cv", "type": "VECTOR", "name": "v", "absoluteBoundingBox": BB(0, 820, 1920, 528)}]}]},
+             text("n", "Next section", 163, 1350, 900, 90, size=60)]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    c = m["clouds"]; d = c.decor
+    assert d.bottom and d.y == -98 and abs(d.w - 100) < 0.01                                # 98px past the section's bottom
+    s = _settings(r, "clouds")
+    assert s["_position"] == "absolute" and s["_offset_orientation_v"] == "end" and s["_offset_y_end"]["size"] == -98
+    assert s["_z_index"] == -1 and "f2e-decor" in s["_css_classes"]
+    ps = _settings(r, None, c.parent_id)
+    assert ps["z_index"] == 0 and ps["overflow"] == "hidden"                                 # behind the text, cut at the edge
+
+def test_case_studies_are_swiped_on_phones_and_dragged_with_a_mouse():
+    r = run("1:2", client=FakeClient(_slider_file()))
+    row = next(n for n in r.ir.nodes if n.slider)
+    lay = next(o.layout for o in row.responsive if o.breakpoint == "mobile")
+    assert lay.direction == "row" and not lay.wrap                                          # cards side by side, swiped
+    cards = [n for n in r.ir.nodes if n.parent_id == row.id]
+    assert cards and all(n.mobile_share == 88 for n in cards)                                # next card peeks in
+    s = _settings(r, None, cards[0].id) if cards[0].type.value == "container" else _settings(r, cards[0].figma_id)
+    assert s["_flex_size_mobile"] == "none"                                                  # never squeezed
+    st = next(n for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "style")
+    h = _settings(r, None, st.id)["html"]
+    assert "pointerdown" in h and "scroll-snap-type:x mandatory" in h

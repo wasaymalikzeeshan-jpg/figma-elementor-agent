@@ -5,6 +5,7 @@ real WordPress + Elementor 4.5 install (tests/wordpress/README.md).
 """
 from __future__ import annotations
 import hashlib, io, json, zipfile
+from pathlib import Path
 from .generator import ASSET_BASE, Page
 from .profiles import ElementorProfile
 
@@ -38,6 +39,33 @@ Target Elementor version: {version}. Review `warnings` in the manifest before pu
 """
 
 
+FORMS_GUIDE = """
+## Forms
+This design has a form. It works with free Elementor, but WordPress needs the small plugin in this ZIP to send it:
+1. WordPress dashboard: Plugins > Add New Plugin > Upload Plugin, choose `figma-elementor-forms.zip`, Install, Activate.
+2. Submissions are e-mailed to your administration e-mail. To use another address: Settings > General >
+   "Form submissions e-mail".
+3. Send one test message from the published page. If it does not arrive, your host may block PHP e-mail:
+   install an SMTP plugin (for example "WP Mail SMTP") and try again.
+Without the plugin, visitors see "Sorry, it could not be sent", so a message is never lost without anyone knowing.
+"""
+PLUGIN = Path(__file__).resolve().parent / "wp_plugin" / "figma-elementor-forms.php"
+
+
+def _plugin_zip() -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("figma-elementor-forms/figma-elementor-forms.php", PLUGIN.read_bytes())
+    return out.getvalue()
+
+
+def _has_form(elements) -> bool:
+    if isinstance(elements, dict):
+        if (elements.get("settings") or {}).get("_f2e_embed", {}).get("kind") == "form": return True
+        return _has_form(elements.get("elements") or [])
+    return any(_has_form(e) for e in elements) if isinstance(elements, list) else False
+
+
 def build_template(page: Page, title: str) -> dict:
     return {"version": TEMPLATE_VERSION, "title": f"{title} - {page.title}", "type": "page",
             "content": page.elements, "page_settings": []}
@@ -62,5 +90,7 @@ def build_package(pages: list[Page], assets: dict[str, bytes], warnings: list[di
         for k, v in files.items(): z.writestr(k, v)
         z.writestr("f2e-manifest.json", json.dumps(manifest, indent=2))
         guide = IMPORT_AUTO if media_base else IMPORT_GUIDE
-        z.writestr("IMPORT.md", guide.format(base=media_base or ASSET_BASE, version=manifest["elementor_target"]))
+        forms = any(_has_form(p.elements) for p in pages)
+        if forms: z.writestr("figma-elementor-forms.zip", _plugin_zip())
+        z.writestr("IMPORT.md", guide.format(base=media_base or ASSET_BASE, version=manifest["elementor_target"]) + (FORMS_GUIDE if forms else ""))
     return buf.getvalue()

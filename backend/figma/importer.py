@@ -99,6 +99,10 @@ def _beside(a: dict, b: dict) -> bool:
             and b["x"] + b["width"] - a["x"] <= 340 and a["height"] <= 160 and b["height"] <= 160)
 
 
+FIELD_WORDS = re.compile(r"\b(e-?mail|phone|mobile|whats ?app|tel|telephone|name|company|website|message|subject|budget|city|"
+                         r"country|address|details|comments?|project)\b", re.I)
+FIELD_KIND = [(re.compile(r"e-?mail", re.I), "email"), (re.compile(r"phone|mobile|whats ?app|\btel\b|number", re.I), "tel"),
+              (re.compile(r"message|details|comment|tell us|describe|project", re.I), "textarea")]
 STAT = re.compile(r"([$€£]?)(\d{1,6}(?:\.\d{1,3})?)([%+MKBXx]{0,3})")
 
 
@@ -130,6 +134,7 @@ class FigmaImporter:
         self.c, self.key = client, file_key
         self.animate = animate                     # live-site motion: scrolling ticker, count-up numbers, typing headline
         self._tickers: dict[str, int] = {}
+        self._faint: list[dict] = []   # big faint decorations, drawn behind their section after the layout is built
         self.max_nodes, self.max_pages, self.max_renders = max_nodes, max_pages, max_renders
         self.nodes: list[dict] = []; self.warnings: list[dict] = []
         self.page_ids: dict[str, str] = {}        # figma frame id -> IR page id
@@ -350,10 +355,137 @@ class FigmaImporter:
             return False
         return True
 
+    def _forms(self, start: int):
+        """A form drawn in Figma (2+ fields - an optional icon, a short placeholder such as "Email address" and an
+        underline or a box - followed by a button) becomes one working form: real inputs in the same look, checked
+        in the browser and sent by e-mail through the small WordPress plugin. The drawn layers it replaces go."""
+        nodes = self.nodes[start:]
+        kids: dict[str, list[dict]] = {}
+        for d in nodes: kids.setdefault(d.get("parent_id"), []).append(d)
+
+        def sub(d):
+            out = []
+            for c in kids.get(d["id"], []): out += [c] + sub(c)
+            return out
+
+        def field(d):
+            if d["type"] != "container": return None
+            b = d["box"]
+            if not (24 <= b["height"] <= 140 and b["width"] >= 160): return None
+            inner = sub(d); texts = [x for x in inner if x["type"] == "text"]
+            if len(texts) != 1 or any(x["type"] in ("button", "embed") for x in inner): return None
+            t = texts[0]; label = re.sub(r"\s+", " ", t["text"]["content"]).strip()
+            if not label or len(label) > 40 or len(label.split()) > 5: return None
+            icon = next((x for x in inner if x["type"] == "image" and x["box"]["width"] <= 48 and x["box"]["height"] <= 48), None)
+            line = next((x for x in inner if x["type"] == "container" and x["box"]["height"] <= 3
+                         and any(f.get("kind") == "solid" for f in (x.get("style") or {}).get("fills", []))), None)
+            st = d.get("style") or {}
+            fill = next((f.get("color") for f in st.get("fills", []) if f.get("kind") == "solid"), None)
+            if not (line or fill or st.get("border_width")): return None
+            return {"node": d, "text": t, "label": label, "icon": icon, "line": line, "fill": fill, "inner": inner}
+
+        def solid(d):
+            return next((f.get("color") for f in (d.get("style") or {}).get("fills", []) if f.get("kind") == "solid"), None)
+
+        for c in [d for d in nodes if d["type"] in ("container", "section")]:
+            ks = kids.get(c["id"], [])
+            for bi, btn in enumerate(ks):
+                if btn["type"] != "button" or not btn.get("text"): continue
+                fs = []
+                for k in reversed(ks[:bi]):
+                    f = field(k)
+                    if not f: break
+                    fs.insert(0, f)
+                if len(fs) < 2 or not any(FIELD_WORDS.search(f["label"]) for f in fs): continue
+                self._make_form(c, fs, btn, sub)
+                return self._forms(start)   # the layer list changed: look again for more forms
+        return None
+
+    def _make_form(self, c: dict, fs: list[dict], btn: dict, sub):
+        t0 = fs[0]["text"]["text"]; first = fs[0]["node"]
+        fields = []
+        for f in fs:
+            n, t, ic = f["node"], f["text"], f["icon"]
+            kind = next((k for rx, k in FIELD_KIND if rx.search(f["label"])), "text")
+            req = kind == "email" or "*" in f["label"] or bool(re.search(r"\bname\b", f["label"], re.I))
+            fields.append({"label": f["label"][:60], "kind": kind, "required": req,
+                           "icon": ic["asset_ref"] if ic and ic.get("asset_ref") else None,
+                           "icon_x": round(max(0, ic["box"]["x"] - n["box"]["x"]), 1) if ic else 0, "icon_w": round(ic["box"]["width"], 1) if ic else 0,
+                           "text_x": round(max(0, t["box"]["x"] - n["box"]["x"]), 1), "h": round(min(400, max(20, n["box"]["height"])), 1)})
+        gaps = [fs[i + 1]["node"]["box"]["y"] - (fs[i]["node"]["box"]["y"] + fs[i]["node"]["box"]["height"]) for i in range(len(fs) - 1)]
+        last = fs[-1]["node"]["box"]
+        bt = btn["text"]; bst = btn.get("style") or {}
+        bg = next((f.get("color") for f in bst.get("fills", []) if f.get("kind") == "solid"), "#000000")
+        col = lambda v, dflt: v[:7] if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", v) else dflt
+        line = fs[0]["line"]
+        lc = next((x.get("color") for x in (line.get("style") or {}).get("fills", []) if x.get("kind") == "solid"), None) if line else None
+        st0 = first.get("style") or {}
+        embed = {"kind": "form", "fields": fields, "font_family": t0.get("font_family", ""), "font_size": t0.get("font_size", 18),
+                 "font_weight": t0.get("font_weight", 400), "color": col(t0.get("color"), "#000000"),
+                 "line": col(lc, None), "box": col(fs[0]["fill"], None),
+                 "border": col(st0.get("border_color"), None) if st0.get("border_width") else None,
+                 "field_radius": min(100, (st0.get("radius") or [0])[0]),
+                 "field_gap": round(min(200, max(0, statistics.median(gaps))), 1),
+                 "button_gap": round(min(200, max(0, btn["box"]["y"] - (last["y"] + last["height"]))), 1),
+                 "button": {"text": bt["content"].strip()[:60], "bg": col(bg, "#000000"), "color": col(bt.get("color"), "#ffffff"),
+                            "font_size": min(80, bt.get("font_size", 18)), "font_weight": bt.get("font_weight", 500),
+                            "h": round(min(200, max(24, btn["box"]["height"])), 1), "radius": min(200, (bst.get("radius") or [0])[0])}}
+        xs = [f["node"]["box"] for f in fs] + [btn["box"]]
+        x0 = min(b["x"] for b in xs); x1 = max(b["x"] + b["width"] for b in xs)
+        box = {"x": x0, "y": first["box"]["y"], "width": x1 - x0, "height": btn["box"]["y"] + btn["box"]["height"] - first["box"]["y"]}
+        place = dict(first.get("place") or {})
+        if place:   # same spot as the first field; its width spans fields and button
+            W = c["box"]["width"] or 1
+            place.update(ml=round((x0 - c["box"]["x"]) / W * 100, 3), w=round(box["width"] / W * 100, 3))
+            for k in ("mobile_ml", "mobile_w", "mobile_keep"): place.pop(k, None)
+        gone = {f["node"]["id"] for f in fs} | {x["id"] for f in fs for x in f["inner"]} | {btn["id"]} | {x["id"] for x in sub(btn)}
+        at = self.nodes.index(first)
+        self.nodes[:] = [d for d in self.nodes if d["id"] not in gone]
+        node = {"id": first["id"] + "-form", "figma_id": first["figma_id"] + ":form", "parent_id": c["id"], "type": "embed",
+                "name": "Form", "box": box, "embed": embed}
+        if place: node["place"] = place
+        self.nodes.insert(min(at, len(self.nodes)), node)
+        self._warn(first["figma_id"], "form_added", f"Form with {len(fields)} fields made working: it sends e-mails once the "
+                   "figma-elementor-forms plugin is active in WordPress.")
+
+    def _place_faint(self, start: int):
+        """Big faint decorations are drawn by Figma and placed behind the section they sit on, positioned absolutely,
+        so they never push the layout around (they were left out before)."""
+        faint, self._faint = self._faint, []
+        boxes = [d for d in self.nodes[start:] if d["type"] == "container" and not d.get("embed")]
+        for k in faint:
+            b = _box(k); area = b["width"] * b["height"]
+
+            def over(d):
+                c = d["box"]
+                w = min(b["x"] + b["width"], c["x"] + c["width"]) - max(b["x"], c["x"])
+                h = min(b["y"] + b["height"], c["y"] + c["height"]) - max(b["y"], c["y"])
+                return max(0, w) * max(0, h)
+            # the smallest container that holds most of it (its section), not a card or row inside
+            cands = [d for d in boxes if over(d) >= 0.5 * area and d["box"]["width"] >= 0.6 * b["width"]]
+            if not cands or len(self.render_assets) >= self.max_renders:
+                self._warn(k["id"], "decorative_skipped", f"Faint decorative layer '{k.get('name', '')}' was left out."); continue
+            # prefer a container as wide as the decoration (the section, not a row inside it), then the smallest
+            d = min(cands, key=lambda d: (not (d["box"]["x"] <= b["x"] + 2 and d["box"]["x"] + d["box"]["width"] >= b["x"] + b["width"] - 2),
+                                          d["box"]["width"] * d["box"]["height"])); c = d["box"]
+            bottom = b["y"] + b["height"] / 2 > c["y"] + c["height"] / 2
+            y = (c["y"] + c["height"]) - (b["y"] + b["height"]) if bottom else b["y"] - c["y"]
+            aid = self.render_assets.setdefault(k["id"], "gfx-" + _safe(k["id"]))
+            self._add({"id": "n" + _safe(k["id"]), "figma_id": k["id"], "parent_id": d["id"], "type": "image",
+                       "name": k.get("name", "Decoration"), "box": b, "asset_ref": aid,
+                       "decor": {"x": round((b["x"] - c["x"]) / c["width"] * 100, 3), "w": round(b["width"] / c["width"] * 100, 3),
+                                 "y": round(y, 1), "bottom": bottom}})
+            if y < -1 or b["x"] < c["x"] - 1 or b["x"] + b["width"] > c["x"] + c["width"] + 1: d["clip"] = True
+            self._warn(k["id"], "decoration_kept", f"Faint layer '{k.get('name', '')}' is drawn behind its section.")
+
     def _decorative(self, k: dict) -> bool:
         """Faint glows and soft multiply-shadows carry no content and would only break the layout."""
         op = float(k.get("opacity", 1))
         if op < 0.35 or (k.get("blendMode") in ("MULTIPLY", "SCREEN", "OVERLAY") and op <= 0.5):
+            b = _box(k)
+            if op >= 0.05 and b["width"] >= 300 and b["height"] >= 120 and (k.get("children") or _fills(k)):
+                self._faint.append(k)   # big and visible (clouds, light beams): kept, behind the content
+                return True
             self._warn(k.get("id", ""), "decorative_skipped", f"Faint decorative layer '{k.get('name', '')}' was left out.")
             return True
         return False
@@ -675,6 +807,9 @@ class FigmaImporter:
         elif kind == "iconlabel":
             mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, direction="row", wrap=False, gap=0,
                                                                                padding=[0, 0, 0, 0], main_align="start", cross_align="start")}]
+        if slider:   # phones/tablets: the cards stay side by side and are swiped through, one at a time
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, direction="row", wrap=False, gap=16, padding=[0, 0, 0, 0],
+                                                                               main_align="start", cross_align="start")}]
         elif kind == "stats" and mobile:  # numbers + captions stacked on phones: centred
             mobile[0]["layout"].update(cross_align="center")
         if not self._add({"id": rid, "figma_id": row[0]["id"] + ":row", "parent_id": parent, "type": "container",
@@ -692,6 +827,9 @@ class FigmaImporter:
             a, b = (d for d in added if d.get("parent_id") == rid)
             a["place"]["mobile_mt"] = round(a["box"]["y"] - rb["y"], 1)
             b["place"].update(mobile_mt=round(b["box"]["y"] - rb["y"], 1), mobile_ml=round(b["box"]["x"] - a["box"]["x"] - a["box"]["width"], 1))
+        if slider:   # each card nearly fills a phone; the edge of the next one shows there is more to swipe
+            for d in added:
+                if d.get("parent_id") == rid and d["type"] in ("container", "image"): d["mobile_share"] = 88
         if kind == "images":   # logos / badges: one line on phones, each keeping its share of the row (fits any width)
             total = sum(_box(k)["width"] for k in row)
             room = 100 - 5 * (len(row) - 1)              # ~5% of the row per 12px gap (fits down to 240px)
@@ -895,6 +1033,8 @@ class FigmaImporter:
             if self.animate: self._typing(fr, start, "body-" + _safe(fr["id"]))
             self._corner_decor(start)
             self._centred_text(start)
+            self._place_faint(start)
+            self._forms(start)
             self._styles(fr, start, "body-" + _safe(fr["id"]))
         assets, data = self._fetch_assets()
         refs = self._references([fr["id"] for fr in frames])
