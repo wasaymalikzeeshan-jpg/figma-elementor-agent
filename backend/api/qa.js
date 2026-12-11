@@ -171,6 +171,6 @@
     return { width: width, errors: counts.error, warnings: counts.warning, issues: issues };
   }
 
-  var WIDTHS = [320, 375, 414, 480, 600, 768, 1024, 1280, 1366, 1440, 1536, 1920, 2560];
+  var WIDTHS = [320, 375, 390, 414, 430, 480, 600, 768, 820, 1024, 1280, 1366, 1440, 1536, 1600, 1920, 2560];
   root.F2EQA = { accuracy: accuracy, responsive: responsive, lines: lines, WIDTHS: WIDTHS, POS_TOL: POS_TOL, SIZE_TOL: SIZE_TOL };
 })(typeof window !== "undefined" ? window : this);

@@ -405,9 +405,24 @@ class ElementorGenerator:
             if n.align_mobile: settings["_flex_align_self_mobile"] = {"start": "flex-start", "end": "flex-end"}[n.align_mobile]
             if wtype == "image" and n.place is not None:
                 settings["width"] = _dim(100, "%")   # image fills its (exactly sized) widget box
+                W = getattr(self, "_frame_w", 0) or 0
+                if W > 1100 and self.p.version >= (3, 18, 0) and not n.decor:
+                    # its width is a % of the page, so its height scales the same way (Figma proportions on laptops)
+                    settings["height"] = {"unit": "custom", "size": f"{round(n.box.height / W * 100, 4):g}vw", "sizes": []}
                 for o in n.responsive:
                     if o.box: settings["_element_custom_width_" + o.breakpoint] = _dim(o.box.width)
             if n.mobile_share: settings["_element_custom_width_mobile"] = _dim(n.mobile_share, "%")
+            if n.text and n.place is not None and n.place.mobile_keep and self.p.version >= (3, 18, 0):
+                # text inside a card-sized group that scales with the screen (step icon + "STEP 1" + card): the text
+                # scales with it, so it stays centred on its icon and inside its card (never under 12px)
+                by = self._by_id(self._ir); g = by.get(n.parent_id)
+                while g is not None and not g.max_w: g = by.get(g.parent_id)
+                if g is not None:
+                    r = round(n.text.font_size / g.max_w, 5)
+                    for bp in ("tablet", "mobile"):
+                        settings[f"typography_font_size_{bp}"] = {"unit": "custom", "sizes": [],
+                                                                  "size": f"clamp(12px, calc(min(100vw - 32px, {g.max_w:g}px) * {r:g}), {n.text.font_size:g}px)"}
+                        if n.text.line_height: settings[f"typography_line_height_{bp}"] = _dim(round(n.text.line_height / n.text.font_size, 3), "em")
             if wtype == "image" and n.decor:   # faint decoration behind the section's content, at its Figma spot
                 d = n.decor
                 for k in [k for k in settings if k.startswith(("height", "_element_custom_width_", "_margin"))]: del settings[k]
@@ -452,6 +467,12 @@ class ElementorGenerator:
         if L.mode == "flex": s.setdefault("flex_wrap_mobile", s.get("flex_wrap", "nowrap"))
         if n.mobile_share: s["width_mobile"] = _dim(n.mobile_share, "%")
         if n.max_w: s["width_mobile"] = {"unit": "custom", "size": f"min(100%, {n.max_w:g}px)", "sizes": []}
+        if n.place is not None and n.place.mobile_keep and L.padding is not None:
+            # part of a card-sized group that scales with the screen: its inner spacing scales too (as % of the
+            # parent's width, like its margins), or the scaled text would no longer fit (phones/tablets)
+            P = max(1.0, (self._by_id(ir).get(n.parent_id) or n).box.width)
+            pad = {k: f"{round(v / P * 100, 3):g}" for k, v in zip(("top", "right", "bottom", "left"), L.padding)}
+            for bp in ("mobile", "tablet"): s[f"padding_{bp}"] = {"unit": "%", **pad, "isLinked": False}
         if any(m.decor and m.parent_id == n.id for m in ir.nodes):
             s["z_index"] = 0   # own layer: its decorations (z-index -1) sit above its background, below its content
             if n.clip: s["overflow"] = "hidden"
@@ -475,6 +496,11 @@ class ElementorGenerator:
                 fit = "contain" if img.asset_ref.startswith("gfx-") else "cover"   # drawn shapes: never crop
                 s["background_size"] = fit; s["background_position"] = "center center"; s["background_repeat"] = "no-repeat"
                 s["min_height"] = _dim(n.box.height)
+                W = getattr(self, "_frame_w", 0) or 0
+                if fit == "contain" and n.place is not None and W > 1100 and self.p.version >= (3, 18, 0):
+                    # a drawn shape placed as % of the page width: its height scales the same way, so on a laptop the
+                    # shape keeps its Figma proportions (a fixed height left icon circles floating above their cards)
+                    s["min_height"] = {"unit": "custom", "size": f"{round(n.box.height / W * 100, 4):g}vw", "sizes": []}
                 if fit == "cover" and ir.children(n.id):   # phones/tablets: a photo section is as tall as its stacked content
                     s["min_height_mobile"] = _dim(0)
             else: self._warn(n, "asset_unresolved", f"no file for background image {img.asset_ref!r}")

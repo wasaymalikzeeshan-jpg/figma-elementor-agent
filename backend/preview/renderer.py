@@ -33,7 +33,7 @@ def _px(d) -> str | None:
     return None if f is None else f"{f:g}px"
 
 
-_CLAMP = re.compile(r"clamp\(\d{1,3}(\.\d+)?px, \d{1,2}(\.\d+)?vw, \d{1,3}(\.\d+)?px\)")
+_CLAMP = re.compile(r"clamp\(\d{1,3}(\.\d+)?px, (\d{1,2}(\.\d+)?vw|calc\(min\(100vw - \d{1,3}px, \d{1,4}(\.\d+)?px\) \* \d(\.\d{1,6})?\)), \d{1,3}(\.\d+)?px\)")
 
 
 _CALC = re.compile(r"calc\(min\(100vw - \d{1,3}px, \d{1,4}(\.\d)?px\) \* \d{1,2}(\.\d{1,4})?\)")
@@ -43,6 +43,12 @@ _CAP = re.compile(r"min\(100%, \d{1,4}(\.\d)?px\)|calc\(100% \+ \d{1,3}px\)")
 def _calc(d) -> str | None:
     """The generator's own phone height rule calc((100vw - Npx) * r); nothing else passes."""
     if isinstance(d, dict) and d.get("unit") == "custom" and _CALC.fullmatch(str(d.get("size", ""))): return str(d["size"])
+    return None
+
+
+def _vw(d) -> str | None:
+    """The generator's own height that scales with the screen, e.g. 4.8958vw; nothing else passes."""
+    if isinstance(d, dict) and d.get("unit") == "custom" and re.fullmatch(r"\d{1,2}(\.\d{1,4})?vw", str(d.get("size", ""))): return str(d["size"])
     return None
 
 
@@ -238,7 +244,7 @@ class PreviewRenderer:
                     layer = f"linear-gradient({ov},{ov})," if _HEX.match(ov) and op0 != 0 else ""
                     size = "contain" if s.get("background_size") == "contain" else "cover"
                     d += [f'background-image:{layer}url("{src}")', f"background-size:{size}", "background-position:center", "background-repeat:no-repeat"]
-                if (v := _px(s.get("min_height"))): d.append(f"min-height:{v}")
+                if (v := _px(s.get("min_height")) or _vw(s.get("min_height"))): d.append(f"min-height:{v}")
                 if s.get("overflow") == "hidden": d.append("overflow:hidden")
                 if s.get("overflow") == "auto": d.append("overflow-x:auto")
                 if s.get("z_index") == 0: d += ["position:relative", "z-index:0"]
@@ -310,7 +316,7 @@ class PreviewRenderer:
                     self._rule("", cls, ["position:absolute", f"left:{x:g}%", f"{side}:{y:g}px", f"width:{w}", "max-width:none",
                                          "height:auto", "display:block", "z-index:-1", "pointer-events:none"])
                     return f'<img class="{cls} f2e-decor" src="{html.escape(src, quote=True)}" alt="">'
-            h = _px(s.get("height"))
+            h = _px(s.get("height")) or _vw(s.get("height"))
             fit = "object-fit:cover" if s.get("object-fit") == "cover" else ""
             self._rule("", cls, [x for x in [f"width:{w}", "max-width:100%", f"height:{h}" if h else "height:auto", fit, "display:block",
                                              "flex:0 0 auto" if s.get("_flex_size") == "none" else ""] if x]
@@ -324,6 +330,11 @@ class PreviewRenderer:
             srcs = s.get("_f2e_src") if isinstance(s.get("_f2e_src"), dict) else {}
             d = ["width:100%", "flex:0 0 auto"] if emb.kind == "marquee" else []
             if emb.kind == "style": d = ["display:none"]
+            if emb.kind == "form":   # its Figma width and spot, like any placed widget
+                if s.get("_element_width") == "initial" and (w := _len(s.get("_element_custom_width"))):
+                    d += [f"width:{w}", "max-width:none" if w.endswith("%") else "max-width:100%"]
+                if (v := _sides(s.get("_margin"))): d.append(f"margin:{v}")
+                d.append("flex:0 0 auto")
             self._rule("", cls, d)
             return f'<div class="{cls}">{embeds.render(emb, lambda aid: self._asset_src(str(srcs.get(aid, ""))))}</div>'
         if wt == "counter":

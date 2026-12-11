@@ -8,11 +8,11 @@ Preview and export are built from the same stored `document.json`; a test assert
 **Put it online:** see [documentation/DEPLOY.md](documentation/DEPLOY.md) (GitHub + Render, free).
 **Run on Windows:** double-click `start-windows.bat`, then open http://127.0.0.1:8000/ (app key: `local-dev-only-please-change`).
 
-## Verified (`python -m pytest tests`: 118 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
+## Verified (`python -m pytest tests`: 122 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
 - **Web dashboard** at `/`: app key, Figma link + token, Convert, Desktop/Tablet/Mobile preview, page switcher,
   conversion notes, Elementor ZIP download, recent previews, demo button that needs no Figma
 - **Check accuracy** (dashboard button, `backend/api/qa.js`): measures every text/image/button against its Figma
-  position at the frame width (score = share within 10px and 12% size), then checks 13 screen widths (320–2560) for
+  position at the frame width (score = share within 10px and 12% size), then checks 17 screen widths (320–2560, incl. 390, 430, 820, 1600) for
   sideways scrolling, cut-off text, overlaps, stretched images, small tap targets, tiny text and laptop text wrapping
   more than in Figma; optional Figma-render overlay with an opacity slider
 - **Images import by themselves:** the Elementor ZIP links every image to this app (`/media/<hash>.png`, public,
@@ -41,6 +41,10 @@ Preview and export are built from the same stored `document.json`; a test assert
   email, email/phone checks, "Sending..." state, success and error messages, spam trap. Submissions are e-mailed by
   the small plugin `figma-elementor-forms.zip` that comes inside the Elementor ZIP (install once; Settings >
   General > "Form submissions e-mail" sets the address; 10 messages per visitor per hour)
+- **Proportions on every screen:** drawn shapes (icon circles, card outlines) and placed pictures scale their
+  height with the page on laptops, like their width; a card-sized group (step icon + "STEP 1" + card) scales as a
+  whole on tablets and phones, text and inner spacing included, so labels stay centred on their icons
+- **Buttons with an arrow icon** keep the label and the arrow on one centred line on phones
 - **Faint decorations kept:** large faint layers such as clouds or light beams (opacity under 35%) are drawn by
   Figma and placed behind their section's content at their Figma spot (they used to be left out)
 - **Phones, spacing:** full-width sections with a background reach the screen edges; a section's top padding and

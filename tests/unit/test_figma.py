@@ -471,7 +471,8 @@ def test_renderer_only_accepts_the_generators_clamp_values():
 def test_images_keep_figma_frame_size_and_crop_instead_of_stretching(tmp_path):
     r = run("1:2", client=FakeClient(freeform_file()))
     s = _settings(r, "badge")
-    assert s["height"]["size"] == 130 and s["object-fit"] == "cover" and s["height_mobile"] == {"unit": "custom", "size": "auto", "sizes": []}   # natural proportions on phones
+    assert s["height"]["size"] == f"{round(130 / 1920 * 100, 4):g}vw" and s["object-fit"] == "cover"   # Figma 130px at 1920, scales with the page
+    assert s["height_mobile"] == {"unit": "custom", "size": "auto", "sizes": []}                          # natural proportions on phones
     info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
     html_ = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
     assert "object-fit:cover" in html_ and "height:auto" in html_       # phones go back to natural height
@@ -972,3 +973,53 @@ def test_case_studies_are_swiped_on_phones_and_dragged_with_a_mouse():
     st = next(n for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "style")
     h = _settings(r, None, st.id)["html"]
     assert "pointerdown" in h and "scroll-snap-type:x mandatory" in h
+
+def test_preview_places_the_form_at_its_figma_spot_like_wordpress(tmp_path):
+    r = run("1:2", client=FakeClient(_form_file()))
+    info = PreviewStore(tmp_path).create(r.ir, profile=PROFILE, title="x", assets=r.assets)
+    page = PreviewStore(tmp_path).get_file(info.project_id, info.token, "index.html")[0].decode()
+    form = next(n for n in r.ir.nodes if n.type.value == "embed" and n.embed.kind == "form")
+    w = f"width:{round(form.place.w, 2):g}%;max-width:none;margin:{form.place.mt:g}% 0% 0% {form.place.ml:g}%"
+    assert w in page                                                                        # its Figma width and spot, not shrunk
+
+def test_button_label_and_its_arrow_stay_on_one_centred_line_on_phones():
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 600), "fills": [], "children": [
+             text("h", "Ready to break through?", 556, 100, 809, 90, size=60),
+             text("cta", "BOOK YOUR STRATEGY CALL", 773, 300, 327, 35, size=24),
+             {"id": "arr", "type": "RECTANGLE", "name": "arrow", "absoluteBoundingBox": BB(1121, 305, 25, 25),
+              "fills": [{"type": "IMAGE", "imageRef": "ref_arrow"}]}]}}
+    r = run("1:2", client=FakeClient(f)); m = by_fid(r)
+    row = next(n for n in r.ir.nodes if n.id == m["cta"].parent_id)
+    lay = next(o.layout for o in row.responsive if o.breakpoint == "mobile")
+    assert lay.direction == "row" and not lay.wrap and lay.cross_align == "center"
+    assert m["cta"].place.mobile_mt == 0 and m["arr"].place.mobile_mt == 0 and m["arr"].place.mobile_ml == 21
+
+def test_step_card_group_scales_as_a_whole_text_and_spacing_included():
+    f = {"name": "S", "document": {"id": "1:2", "type": "FRAME", "name": "Website", "clipsContent": True,
+         "absoluteBoundingBox": BB(0, 0, 1920, 900), "fills": [], "children": [
+             {"id": "col", "type": "GROUP", "name": "step", "absoluteBoundingBox": BB(156, 100, 418, 360), "children": [
+                 {"id": "ic", "type": "RECTANGLE", "name": "icon", "absoluteBoundingBox": BB(234, 100, 94, 94), "fills": [{"type": "IMAGE", "imageRef": "ref_icon"}]},
+                 text("lbl", "STEP 1", 351, 113, 160, 60, size=48, weight=700),
+                 {"id": "card", "type": "FRAME", "name": "card", "absoluteBoundingBox": BB(156, 143, 418, 316), "fills": [],
+                  "children": [text("tt", "The Audit", 182, 260, 239, 64, size=50, weight=700),
+                               text("tb", "We build a roadmap based on unit economics.", 182, 340, 287, 90, size=20)]}]}]}}
+    r = run("1:2", client=FakeClient(f))
+    s = _settings(r, "tt")
+    assert "calc(min(100vw - 32px, 418px) * 0.11962)" in s["typography_font_size_mobile"]["size"]   # 50/418 of the group
+    assert s["typography_font_size_tablet"] == s["typography_font_size_mobile"]
+    ls = _settings(r, "lbl")
+    assert "418px) * 0.11483" in ls["typography_font_size_mobile"]["size"]                    # STEP label scales with its icon
+    card = next(n for n in r.ir.nodes if n.figma_id == "card" or n.figma_id.startswith("card:"))
+    if card.type.value == "container":
+        cs = _settings(r, None, card.id)
+        assert cs["padding_mobile"]["unit"] == "%"                                            # spacing scales too
+
+def test_drawn_shapes_and_pictures_keep_their_proportions_on_laptops():
+    r = run("1:2", client=FakeClient(freeform_file()))
+    s = _settings(r, "badge")
+    assert s["height"]["size"].endswith("vw")                                                 # height follows the page width
+    shapes = [n for n in r.ir.nodes if n.type.value == "container" and n.place is not None
+              and any(f.kind == "image" and (f.asset_ref or "").startswith("gfx-") for f in n.style.fills)]
+    for n in shapes:
+        assert _settings(r, None, n.id)["min_height"]["size"].endswith("vw")

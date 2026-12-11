@@ -740,6 +740,11 @@ class FigmaImporter:
             return "ticker"   # runs past the page edges on purpose (clipped by the frame): a marquee / ticker strip
         if len(row) == 2 and self._imagelike(row[0]) and row[1].get("type") == "TEXT" and _beside(_box(row[0]), _box(row[1])):
             return "iconlabel"   # small picture + its label (e.g. a step icon and "STEP 1"): stays side by side on phones
+        if len(row) == 2 and row[0].get("type") == "TEXT" and self._imagelike(row[1]):
+            a, b = _box(row[0]), _box(row[1])
+            ov = min(a["y"] + a["height"], b["y"] + b["height"]) - max(a["y"], b["y"])
+            if b["width"] <= 48 and b["height"] <= 48 and 0 <= b["x"] - (a["x"] + a["width"]) <= 80 and ov >= 0.5 * min(a["height"], b["height"]):
+                return "labelicon"   # a button label and its arrow icon: one centred line on phones
         if self.clip and rb["y"] - self.clip["y"] < 200 and texts and any(self._imagelike(k) for k in row) and len(row) >= 3:
             return "header"
         if len(row) >= 2 and all(self._imagelike(k) or (k.get("_stack") and all(self._imagelike(c) for c in k.get("children") or [])) for k in row):
@@ -807,6 +812,9 @@ class FigmaImporter:
         elif kind == "iconlabel":
             mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, direction="row", wrap=False, gap=0,
                                                                                padding=[0, 0, 0, 0], main_align="start", cross_align="start")}]
+        elif kind == "labelicon":
+            mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, direction="row", wrap=False, gap=0,
+                                                                               padding=[0, 0, 0, 0], cross_align="center")}]
         if slider:   # phones/tablets: the cards stay side by side and are swiped through, one at a time
             mobile = [{"breakpoint": "mobile", "inferred": True, "layout": dict(layout, direction="row", wrap=False, gap=16, padding=[0, 0, 0, 0],
                                                                                main_align="start", cross_align="start")}]
@@ -827,6 +835,10 @@ class FigmaImporter:
             a, b = (d for d in added if d.get("parent_id") == rid)
             a["place"]["mobile_mt"] = round(a["box"]["y"] - rb["y"], 1)
             b["place"].update(mobile_mt=round(b["box"]["y"] - rb["y"], 1), mobile_ml=round(b["box"]["x"] - a["box"]["x"] - a["box"]["width"], 1))
+        if kind == "labelicon":
+            a, b = (d for d in added if d.get("parent_id") == rid)
+            a["place"]["mobile_mt"] = 0
+            b["place"].update(mobile_mt=0, mobile_ml=round(max(8, b["box"]["x"] - a["box"]["x"] - a["box"]["width"]), 1))
         if slider:   # each card nearly fills a phone; the edge of the next one shows there is more to swipe
             for d in added:
                 if d.get("parent_id") == rid and d["type"] in ("container", "image"): d["mobile_share"] = 88
