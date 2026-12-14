@@ -8,7 +8,7 @@ Preview and export are built from the same stored `document.json`; a test assert
 **Put it online:** see [documentation/DEPLOY.md](documentation/DEPLOY.md) (GitHub + Render, free).
 **Run on Windows:** double-click `start-windows.bat`, then open http://127.0.0.1:8000/ (app key: `local-dev-only-please-change`).
 
-## Verified (`python -m pytest tests`: 123 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
+## Verified (`python -m pytest tests`: 126 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
 - **Web dashboard** at `/`: app key, Figma link + token, Convert, Desktop/Tablet/Mobile preview, page switcher,
   conversion notes, Elementor ZIP download, recent previews, demo button that needs no Figma
 - **Check accuracy** (dashboard button, `backend/api/qa.js`): measures every text/image/button against its Figma
@@ -38,6 +38,13 @@ Preview and export are built from the same stored `document.json`; a test assert
   drag on desktop, no scrollbar
 - **Figma token on the server (optional):** set `FIGMA_TOKEN` in Render → Environment and the token box disappears
   from the app; a token pasted in the app still wins
+- **Upload a .fig file (no token, no shared access):** in Figma use File → Save local copy… (if it is greyed
+  out on a view-only file, first use "Duplicate to your drafts", then Save local copy from the copy), then
+  "Convert .fig file" in the app. The file is read on the server (zip + kiwi format, zstd), images are taken
+  from inside it, and the reference picture used for checking is drawn locally from the file's own shapes and
+  letter outlines. Checked on the 163 MB "IGM - Website Design" file: the result equals the Figma-link result
+  (174 of 174 parts, 0 differences). Limits: 200 MB per file; FigJam and Slides files are refused; radial
+  gradients in the reference picture are approximate. New libraries: `zstandard`, `resvg-py`
 - **Working forms (free Elementor):** a form drawn in Figma (fields with an icon, a placeholder such as "Email
   address" and an underline or box, then a button) becomes a real form in the same spot and look: required name and
   email, email/phone checks, "Sending..." state, success and error messages, spam trap. Submissions are e-mailed by

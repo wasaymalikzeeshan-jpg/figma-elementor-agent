@@ -10,6 +10,7 @@ from backend.elementor.validator import validate_document
 from backend.preview.store import BuildError, PreviewNotFound, PreviewStore
 from backend.figma.client import FigmaClient, FigmaError, parse_figma_url
 from backend.figma.importer import FigmaImporter
+from backend.figma.figfile import MAX_FILE
 
 app = FastAPI(title="Figma→Elementor Agent", version="0.3.0")
 app.state.store = PreviewStore(Path(os.getenv("F2E_PREVIEW_DIR", ".previews")), ttl=int(os.getenv("F2E_PREVIEW_TTL", "86400")))
@@ -164,6 +165,42 @@ def figma_import(body: FigmaImportRequest, request: Request):
     except BuildError as e: raise HTTPException(422, f"Preview could not be built: {e}")
     out = _out(request, info)
     out.update(title=title, figma_pages=result.pages, warnings=_group(result.warnings + info.warnings))
+    return out
+
+
+@app.post("/figma/upload", dependencies=[Depends(require_key)])
+async def figma_upload(request: Request, title: str | None = Query(None, max_length=120),
+                       frame: str | None = Query(None, max_length=60, pattern=r"^\d+[:-]\d+$"),
+                       animations: bool = True, elementor_version: str = Query("3.28.0", pattern=VERSION_RE)):
+    """Convert an uploaded .fig file (Figma: File -> Save local copy). No Figma token or file access is needed.
+    The body is the file itself; it is kept in a private temporary folder only while converting."""
+    import tempfile
+    from starlette.concurrency import run_in_threadpool
+    from backend.figma.figclient import FigFileClient
+    fd, path = tempfile.mkstemp(prefix="f2e-upload-", suffix=".fig")
+    try:
+        size = 0
+        with os.fdopen(fd, "wb") as out:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_FILE: raise HTTPException(413, "The .fig file is larger than 200 MB.")
+                out.write(chunk)
+        if size < 16: raise HTTPException(400, "No file received. Choose a .fig file and try again.")
+
+        def convert():
+            with FigFileClient(path) as c:
+                return FigmaImporter(c, "upload", animate=animations).run(frame.replace("-", ":") if frame else None)
+        try: result = await run_in_threadpool(convert)
+        except FigmaError as e: raise HTTPException(400, str(e))
+    finally:
+        try: os.unlink(path)
+        except OSError: pass
+    name = title or result.title
+    try: info = await run_in_threadpool(lambda: request.app.state.store.create(
+            result.ir, profile=_profile(elementor_version), title=name, assets=result.assets, references=result.references))
+    except BuildError as e: raise HTTPException(422, f"Preview could not be built: {e}")
+    out = _out(request, info)
+    out.update(title=name, figma_pages=result.pages, warnings=_group(result.warnings + info.warnings))
     return out
 
 

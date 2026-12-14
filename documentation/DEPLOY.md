@@ -41,6 +41,9 @@ You need: a GitHub account, a Render account and a Figma account. All three have
    | `F2E_PREVIEW_TTL` | `86400` (previews last 24 hours) |
    | `FIGMA_TOKEN` | optional: your Figma personal access token. Then nobody pastes a token in the app; it can read every file your Figma account can open. Keep it secret like the app key. |
 
+   Not needed if you only use **Convert .fig file** (upload). Render's free plan has 512 MB of memory: very large
+   .fig files (over about 150 MB) may be slow or stop with an out-of-memory error there; a paid instance fixes that.
+
 5. Click **Create Web Service**. The first build takes a few minutes. When the log says
    `Application startup complete`, open the address shown at the top (`https://….onrender.com`).
 

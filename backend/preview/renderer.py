@@ -46,6 +46,16 @@ def _calc(d) -> str | None:
     return None
 
 
+def _grad(s: dict, prefix: str) -> str | None:
+    """The generator's two-colour linear gradient (background or overlay); only checked colours and numbers pass."""
+    if s.get(prefix + "_background") != "gradient": return None
+    a, b = str(s.get(prefix + "_color", "")), str(s.get(prefix + "_color_b", ""))
+    num = lambda k, dflt: _n((s.get(prefix + k) or {}).get("size")) if isinstance(s.get(prefix + k), dict) else dflt
+    ang, sa, sb = num("_gradient_angle", 180), num("_color_stop", 0), num("_color_b_stop", 100)
+    if not (_HEX.match(a) and _HEX.match(b)) or None in (ang, sa, sb): return None
+    return f"linear-gradient({ang:g}deg,{a} {sa:g}%,{b} {sb:g}%)"
+
+
 def _vw(d) -> str | None:
     """The generator's own height that scales with the screen, e.g. 4.8958vw; nothing else passes."""
     if isinstance(d, dict) and d.get("unit") == "custom" and re.fullmatch(r"\d{1,2}(\.\d{1,4})?vw", str(d.get("size", ""))): return str(d["size"])
@@ -101,7 +111,7 @@ def _safe_style(style: str) -> str:
         k, _, v = decl.partition(":"); k, v = k.strip().lower(), v.strip()
         if k == "color" and _HEX.match(v): keep.append(f"color:{v}")
         elif k == "font-weight" and re.fullmatch(r"[1-9]00", v): keep.append(f"font-weight:{v}")
-        elif k == "font-size" and re.fullmatch(r"\d{1,3}(\.\d+)?px", v): keep.append(f"font-size:{v}")
+        elif k == "font-size" and re.fullmatch(r"\d{1,3}(\.\d+)?px|\d(\.\d{1,3})?em", v): keep.append(f"font-size:{v}")
     return ";".join(keep)
 
 
@@ -220,7 +230,12 @@ class PreviewRenderer:
             self.issues.append("element with invalid id skipped"); return ""
         cls, s = f"e-{eid}", e.get("settings") if isinstance(e.get("settings"), dict) else {}
         if e.get("elType") == "container": return self._container(e, cls, s)
-        if e.get("elType") == "widget": return self._widget(e, cls, s)
+        if e.get("elType") == "widget":
+            out = self._widget(e, cls, s)
+            z = s.get("_z_index")
+            if isinstance(z, int) and 1 <= z <= 999 and s.get("_position") != "absolute":
+                self._rule("", cls, ["position:relative", f"z-index:{z}"])   # Figma's stacking among overlapping layers
+            return out
         self.issues.append(f"{eid}: unknown elType"); return ""
 
     def _container(self, e, cls, s) -> str:
@@ -235,19 +250,22 @@ class PreviewRenderer:
                       "flex-shrink:0" if w and w.endswith("%") else ""]
                 d = [x for x in d if x]
                 if s.get("flex_wrap") == "wrap": d.append("flex-wrap:wrap")
-                if _HEX.match(str(s.get("background_color", ""))): d.append(f"background-color:{s['background_color']}")
+                if _HEX.match(str(s.get("background_color", ""))) and s.get("background_background") != "gradient":
+                    d.append(f"background-color:{s['background_color']}")
+                if (g := _grad(s, "background")): d.append(f"background-image:{g}")
                 bg = s.get("background_image") if isinstance(s.get("background_image"), dict) else {}
                 hidden = s.get("background_size") == "initial" and isinstance(s.get("background_bg_width"), dict) and _n(s["background_bg_width"].get("size")) == 0
                 if bg and not hidden and (src := self._asset_src(str(bg.get("url", "")))):
                     ov = str(s.get("background_overlay_color", ""))
                     op0 = _n((s.get("background_overlay_opacity") or {}).get("size")) if isinstance(s.get("background_overlay_opacity"), dict) else None
                     layer = f"linear-gradient({ov},{ov})," if _HEX.match(ov) and op0 != 0 else ""
+                    if (g := _grad(s, "background_overlay")) and op0 != 0: layer = g + ","
                     size = "contain" if s.get("background_size") == "contain" else "cover"
                     d += [f'background-image:{layer}url("{src}")', f"background-size:{size}", "background-position:center", "background-repeat:no-repeat"]
                 if (v := _px(s.get("min_height")) or _vw(s.get("min_height"))): d.append(f"min-height:{v}")
                 if s.get("overflow") == "hidden": d.append("overflow:hidden")
                 if s.get("overflow") == "auto": d.append("overflow-x:auto")
-                if s.get("z_index") == 0: d += ["position:relative", "z-index:0"]
+                if isinstance(s.get("z_index"), int) and 0 <= s["z_index"] <= 999: d += ["position:relative", f"z-index:{s['z_index']}"]
                 if (v := _sides(s.get("border_radius"))): d.append(f"border-radius:{v}")
             if (v := _sides(s.get("padding" + sfx))): d.append(f"padding:{v}")
             if bp and (v := _px(s.get("min_height" + sfx)) or _calc(s.get("min_height" + sfx))): d.append(f"min-height:{v}")

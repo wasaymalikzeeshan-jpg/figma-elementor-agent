@@ -1,6 +1,7 @@
 """Figma import tests. A fake client returns JSON shaped like the real Figma REST API."""
 import hashlib, io, json, os, re, urllib.error, zipfile
 import pytest
+from pathlib import Path
 from fastapi.testclient import TestClient
 from backend.figma.client import FigmaClient, FigmaError, parse_figma_url
 from backend.figma.importer import FigmaImporter
@@ -975,7 +976,9 @@ def test_faint_full_width_decoration_sits_behind_its_section(tmp_path):
     assert d.bottom and d.y == -98 and abs(d.w - 100) < 0.01                                # 98px past the section's bottom
     s = _settings(r, "clouds")
     assert s["_position"] == "absolute" and s["_offset_orientation_v"] == "end" and s["_offset_y_end"]["size"] == -98
-    assert s["_z_index"] == -1 and "f2e-decor" in s["_css_classes"]
+    assert s["_z_index"] == 0 and "f2e-decor" in s["_css_classes"]
+    kids = [n.id for n in r.ir.nodes if n.parent_id == c.parent_id]
+    assert kids[0] == c.id                                                                   # first: under the content
     ps = _settings(r, None, c.parent_id)
     assert ps["z_index"] == 0 and ps["overflow"] == "hidden"                                 # behind the text, cut at the edge
 
@@ -1041,3 +1044,43 @@ def test_drawn_shapes_and_pictures_keep_their_proportions_on_laptops():
               and any(f.kind == "image" and (f.asset_ref or "").startswith("gfx-") for f in n.style.fills)]
     for n in shapes:
         assert _settings(r, None, n.id)["min_height"]["size"].endswith("vw")
+
+
+# ------------------------------------------------------------------ .fig upload (no token, no Figma access)
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+
+def _tiny_fig() -> bytes:
+    return (FIXTURES / "tiny.fig").read_bytes()
+
+def test_fig_reader_decodes_a_real_figma_file():
+    from backend.figma.figfile import read_fig, FigFileError
+    msg, meta, images = read_fig(_tiny_fig())
+    types = [n.get("type") for n in msg["nodeChanges"]]
+    assert "DOCUMENT" in types and "CANVAS" in types and len(msg["blobs"]) > 0
+    for bad in (b"", b"hello world, not a figma file", b"PK\x03\x04broken"):
+        with pytest.raises(FigFileError): read_fig(bad)
+
+def test_fig_tree_matches_the_figma_api_shape():
+    from backend.figma.figfile import read_fig
+    from backend.figma.figtree import FigTree
+    msg, _, _ = read_fig(_tiny_fig())
+    doc = FigTree(msg).document()
+    assert doc["type"] == "DOCUMENT" and doc["children"][0]["type"] == "CANVAS"
+    layers = []
+    def walk(n):
+        layers.append(n)
+        for c in n.get("children", []): walk(c)
+    walk(doc)
+    shape = next(n for n in layers if n["type"] not in ("DOCUMENT", "CANVAS", "FRAME", "GROUP"))
+    b = shape["absoluteBoundingBox"]
+    assert b["width"] > 0 and b["height"] > 0 and "fills" in shape and "strokes" in shape
+
+def test_fig_upload_endpoint_converts_without_token(api):
+    r = api.post("/figma/upload", headers={"x-api-key": "k", "Content-Type": "application/octet-stream"}, content=_tiny_fig())
+    assert r.status_code == 200, r.text
+    assert r.json()["preview_url"] and r.json()["pages"]
+    bad = api.post("/figma/upload", headers={"x-api-key": "k"}, content=b"not a fig file at all")
+    assert bad.status_code == 400 and "fig" in bad.json()["detail"].lower()
+    assert api.post("/figma/upload", content=_tiny_fig()).status_code == 401              # app key still required
+    page = api.get("/").text
+    assert 'id="ffile"' in page and "Save local copy" in page

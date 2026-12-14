@@ -58,6 +58,14 @@ def _nbsp_text(h: str) -> str:
 def _html_text(s: str) -> str: return _spaces(html.escape(s.rstrip(" "), quote=False)).replace("\n", "<br>")
 
 
+def _gradient(prefix: str, f) -> dict:
+    """Elementor's two-colour linear gradient controls (background or background_overlay)."""
+    return {f"{prefix}_background": "gradient", f"{prefix}_color": f.color, f"{prefix}_color_b": f.color_b,
+            f"{prefix}_color_stop": {"unit": "%", "size": f.stop, "sizes": []},
+            f"{prefix}_color_b_stop": {"unit": "%", "size": f.stop_b, "sizes": []},
+            f"{prefix}_gradient_type": "linear", f"{prefix}_gradient_angle": {"unit": "deg", "size": f.angle, "sizes": []}}
+
+
 def _tablet_from_phone(s: dict):
     """Tablets use the stacked phone layout: a free-form desktop design shrunk to tablet width leaves columns too
     narrow for the text. Every phone layout setting also applies to tablets unless a tablet value exists; font
@@ -88,8 +96,10 @@ def _span_html(tx, a: int, b: int) -> str:
         chunk = _spaces(html.escape(tx.content[i:j], quote=False))
         r = next((r for r in tx.runs if r.start <= i and j <= r.end), None)
         if r:
+            # a word in another size keeps its ratio to the paragraph (em), so it shrinks with it on phones
+            em = round(r.size / tx.font_size, 3) if r.size and tx.font_size else None
             st = ";".join(x for x in (f"color:{r.color}" if r.color else "", f"font-weight:{r.weight}" if r.weight else "",
-                                      f"font-size:{r.size:g}px" if r.size else "") if x)
+                                      (f"font-size:{em:g}em" if em and abs(em - 1) > 0.001 else "") if r.size else "") if x)
             chunk = f'<span style="{st}">{chunk}</span>'
         ln = next((h for (x, y, h) in links if x <= i and j <= y), None)
         if ln: chunk = f'<a href="{html.escape(ln, quote=True)}" style="color:inherit;text-decoration:none">{chunk}</a>'
@@ -412,6 +422,7 @@ class ElementorGenerator:
                 for o in n.responsive:
                     if o.box: settings["_element_custom_width_" + o.breakpoint] = _dim(o.box.width)
             if n.mobile_share: settings["_element_custom_width_mobile"] = _dim(n.mobile_share, "%")
+            if n.z: settings["_z_index"] = n.z   # Figma's stacking among overlapping layers
             if n.text and n.place is not None and n.place.mobile_keep and self.p.version >= (3, 18, 0):
                 # text inside a card-sized group that scales with the screen (step icon + "STEP 1" + card): the text
                 # scales with it, so it stays centred on its icon and inside its card (never under 12px)
@@ -429,7 +440,7 @@ class ElementorGenerator:
                 settings.update({"_position": "absolute", "_offset_orientation_h": "start", "_offset_x": _dim(d.x, "%"),
                                  "_offset_orientation_v": "end" if d.bottom else "start", ("_offset_y_end" if d.bottom else "_offset_y"): _dim(d.y),
                                  "_element_width": "initial", "_element_custom_width": _dim(d.w, "%"), "width": _dim(100, "%"),
-                                 "_z_index": -1, "_css_classes": "f2e-img f2e-decor"})
+                                 "_z_index": 0, "_css_classes": "f2e-img f2e-decor"})
             if wtype == "button" and n.place is not None:   # Figma button box: full widget width, height via padding
                 fs = n.text.font_size if n.text else 16
                 v = max(0.0, round((n.box.height - fs * 1.2) / 2, 1))
@@ -473,8 +484,9 @@ class ElementorGenerator:
             P = max(1.0, (self._by_id(ir).get(n.parent_id) or n).box.width)
             pad = {k: f"{round(v / P * 100, 3):g}" for k, v in zip(("top", "right", "bottom", "left"), L.padding)}
             for bp in ("mobile", "tablet"): s[f"padding_{bp}"] = {"unit": "%", **pad, "isLinked": False}
+        if n.z: s["z_index"] = n.z   # Figma's stacking among overlapping layers
         if any(m.decor and m.parent_id == n.id for m in ir.nodes):
-            s["z_index"] = 0   # own layer: its decorations (z-index -1) sit above its background, below its content
+            s["z_index"] = 0   # own layer; its decoration (first child) sits above its background/overlay, below its content
             if n.clip: s["overflow"] = "hidden"
         if n.slider:   # the cards past the page edge are reached by scrolling the row (swipe / trackpad), card by card
             s["overflow"] = "auto"; s["css_classes"] = "f2e-slider"
@@ -482,11 +494,18 @@ class ElementorGenerator:
         fill = next((f for f in n.style.fills if f.kind == "solid" and f.color), None)
         if fill: s["background_background"] = "classic"; s["background_color"] = fill.color
         img = next((f for f in n.style.fills if f.kind == "image" and f.asset_ref), None)
+        grad = next((f for f in n.style.fills if f.kind == "gradient" and f.color and f.color_b), None)
+        if grad and not img:   # Figma linear gradient = Elementor gradient background (two colours)
+            s.update(_gradient("background", grad))
         if img:
-            above = [f for f in n.style.fills[n.style.fills.index(img) + 1:] if f.kind == "solid" and f.color]
+            above = [f for f in n.style.fills[n.style.fills.index(img) + 1:] if f.kind in ("solid", "gradient") and f.color]
             if above:  # a colour layer on top of the photo in Figma = Elementor background overlay
                 s.pop("background_color", None)
-                s["background_overlay_background"] = "classic"; s["background_overlay_color"] = above[-1].color
+                top = above[-1]
+                if top.kind == "gradient" and top.color_b: s.update(_gradient("background_overlay", top))
+                else: s["background_overlay_background"] = "classic"; s["background_overlay_color"] = top.color
+                # the colour's own transparency is the overlay's strength; Elementor would otherwise halve it (50% default)
+                s["background_overlay_opacity"] = {"unit": "px", "size": 1, "sizes": []}
             below = [f for f in n.style.fills[:n.style.fills.index(img)] if f.kind == "solid" and f.color]
             if below: s["background_color"] = below[-1].color
             url = self.asset_urls.get(img.asset_ref, "")

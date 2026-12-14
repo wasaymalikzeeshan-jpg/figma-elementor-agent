@@ -26,6 +26,11 @@ button,.btn{appearance:none;border:1px solid #cfd4da;background:#fff;color:var(-
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);width:100%;justify-content:center;margin-top:16px;padding:11px}
 button:disabled{opacity:.6;cursor:wait}
 button.link{border:none;background:none;color:var(--accent);padding:0;font-weight:500}
+.or{display:flex;align-items:center;gap:10px;margin:18px 0 6px;color:var(--muted);font-size:12.5px}
+.or::before,.or::after{content:"";flex:1;border-top:1px solid #e5e7eb}
+input[type=file]{padding:8px;font-size:13px}
+.bar{height:6px;background:#e5e7eb;border-radius:3px;margin-top:10px;overflow:hidden}
+.bar>div{height:100%;width:0;background:#2563eb;transition:width .2s}
 .msg{margin-top:12px;padding:10px 12px;border-radius:7px;font-size:13.5px;display:none}
 .msg.err{display:block;background:var(--err-bg);color:var(--err)}
 .msg.info{display:block;background:#eef3ff;color:#1d3d9a}
@@ -85,6 +90,12 @@ summary{cursor:pointer;font-weight:600}
       <label class="check"><input id="anim" type="checkbox" checked> Add live-site animations (scrolling ticker, counting numbers, typing headline)</label>
       <label class="check"><input id="remember" type="checkbox"> Remember key and token in this browser</label>
       <button class="primary" id="go">Convert to website</button>
+      <div class="or"><span>or upload the design file</span></div>
+      <label for="ffile">Figma file (.fig)</label>
+      <input id="ffile" type="file" accept=".fig">
+      <p class="hint">No link, token or file access needed. In Figma: menu → <b>File → Save local copy…</b> If that is greyed out (view-only file), first choose <b>Duplicate to your drafts</b>, then save the copy.</p>
+      <button class="primary" id="upload">Convert .fig file</button>
+      <div class="bar" id="bar" hidden><div id="barfill"></div></div>
       <div class="msg" id="msg"></div>
       <p class="hint" style="margin-top:12px">No Figma file handy? <button class="link" id="demo">Create a demo preview</button></p>
       <p class="hint">Result looks wrong? <button class="link" id="raw">Download design data</button> and send it to your developer.</p>
@@ -181,7 +192,7 @@ summary{cursor:pointer;font-weight:600}
     return body;
   }
   function busy(on, label){
-    $("go").disabled = on; $("demo").disabled = on;
+    $("go").disabled = on; $("demo").disabled = on; $("upload").disabled = on;
     $("go").textContent = on ? (label || "Working…") : "Convert to website";
   }
 
@@ -200,6 +211,37 @@ summary{cursor:pointer;font-weight:600}
       clear(); showResult(res, res.title); remember(res, res.title);
     } catch(e){ show("err", e.message); }
     finally { busy(false); }
+  });
+
+  // ---------- .fig upload (no token or access needed)
+  $("upload").addEventListener("click", () => {
+    clear(); persist();
+    const f = $("ffile").files[0], key = $("appkey").value.trim();
+    if (!key) return show("err","Enter the app key first.");
+    if (!f) return show("err","Choose a .fig file first.");
+    if (!/\.fig$/i.test(f.name)) return show("err","That is not a .fig file. In Figma use File → Save local copy.");
+    if (f.size > 200*1024*1024) return show("err","The file is larger than 200 MB.");
+    const q = new URLSearchParams({animations: $("anim").checked ? "true" : "false"});
+    if ($("ftitle").value.trim()) q.set("title", $("ftitle").value.trim());
+    const fr = ($("furl").value.match(/node-id=(\d+[-:]\d+)/) || [])[1];
+    if (fr && fr !== "0-1") q.set("frame", fr);   // a frame link pasted above: convert only that frame
+    busy(true, "Uploading…"); $("upload").textContent = "Uploading…";
+    $("bar").hidden = false; $("barfill").style.width = "0%";
+    show("info", "Uploading " + (f.size/1048576).toFixed(0) + " MB…");
+    const x = new XMLHttpRequest();
+    x.open("POST", "/figma/upload?" + q.toString());
+    x.setRequestHeader("x-api-key", key); x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = e => { if (e.lengthComputable) {
+      const p = Math.round(e.loaded / e.total * 100); $("barfill").style.width = p + "%";
+      show("info", p < 100 ? "Uploading… " + p + "%" : "Uploaded. Reading the design and building the website (large files can take a few minutes)…");
+      if (p >= 100) $("upload").textContent = "Building…"; } };
+    const done = () => { busy(false); $("upload").textContent = "Convert .fig file"; $("bar").hidden = true; };
+    x.onload = () => { let b = null; try { b = JSON.parse(x.responseText); } catch(e){}
+      done();
+      if (x.status >= 200 && x.status < 300 && b) { clear(); showResult(b, b.title); remember(b, b.title); }
+      else show("err", x.status === 413 ? "The file is too large for the server." : errorText(x.status, b)); };
+    x.onerror = () => { done(); show("err", "Upload failed: check your connection and try again."); };
+    x.send(f);
   });
 
   // ---------- demo (no Figma needed)

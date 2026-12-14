@@ -12,6 +12,7 @@ Mapping rules (deliberately simple and honest; every approximation adds a warnin
   * Vectors/shapes/icons -> rasterised to PNG by Figma and used as images.
 """
 from __future__ import annotations
+import math
 import re, statistics
 from dataclasses import dataclass, field
 from backend.design_ir.schema import DesignIR
@@ -273,7 +274,24 @@ class FigmaImporter:
                 c = _hex(f.get("color"), f.get("opacity", 1))
                 if c: fills.append({"kind": "solid", "color": c})
             elif t and t.startswith("GRADIENT"):
-                stops = f.get("gradientStops") or []
+                stops = sorted(f.get("gradientStops") or [], key=lambda s: float(s.get("position", 0)))
+                hp = f.get("gradientHandlePositions") or []
+                op = float(f.get("opacity", 1))
+                if t == "GRADIENT_LINEAR" and len(stops) >= 2 and len(hp) >= 2:
+                    # Elementor (free) draws two-colour linear gradients; Figma's handles are in the layer's 0..1 space
+                    b = _box(n)
+                    dx = (float(hp[1]["x"]) - float(hp[0]["x"])) * (b["width"] or 1)
+                    dy = (float(hp[1]["y"]) - float(hp[0]["y"])) * (b["height"] or 1)
+                    a, z = stops[0], stops[-1]
+                    ca, cz = _hex(a.get("color"), op), _hex(z.get("color"), op)
+                    if ca and cz:
+                        fills.append({"kind": "gradient", "color": ca, "color_b": cz,
+                                      "angle": round(math.degrees(math.atan2(dx, -dy)) % 360, 2),
+                                      "stop": round(max(0.0, min(100.0, float(a.get("position", 0)) * 100)), 2),
+                                      "stop_b": round(max(0.0, min(100.0, float(z.get("position", 1)) * 100)), 2)})
+                        if len(stops) > 2:
+                            self._warn(n.get("id", ""), "gradient_simplified", f"Gradient on '{n.get('name', '')}' keeps its first and last colours.")
+                        continue
                 c = _hex(stops[0].get("color")) if stops else None
                 if c: fills.append({"kind": "solid", "color": c})
                 self._warn(n.get("id", ""), "gradient_simplified", f"Gradient on '{n.get('name', '')}' shown as a solid colour.")
@@ -354,6 +372,17 @@ class FigmaImporter:
             self._warn(k.get("id", ""), "off_canvas", f"'{k.get('name', '')}' is mostly outside the page frame and was left out.")
             return False
         return True
+
+    def _z_order(self, kids: list[dict]):
+        """Layers that overlap keep Figma's stacking (a glow behind a rocket), not the top-to-bottom order the
+        layout uses: each gets its rank in Figma's drawing order as z-index."""
+        def overlaps(a, b):
+            return a["x"] < b["x"] + b["width"] - 2 and b["x"] < a["x"] + a["width"] - 2 and \
+                   a["y"] < b["y"] + b["height"] - 2 and b["y"] < a["y"] + a["height"] - 2
+        rank = lambda d: self._paint.get(re.sub(r"(:(stack|row\d*|col|form|styles))+$", "", d.get("figma_id", "")), 10 ** 9)
+        bad = any(overlaps(a["box"], b["box"]) and rank(a) > rank(b) for i, a in enumerate(kids) for b in kids[i + 1:])
+        if bad:
+            for z, d in enumerate(sorted(kids, key=rank), start=1): d["z"] = min(z, 999)
 
     def _forms(self, start: int):
         """A form drawn in Figma (2+ fields - an optional icon, a short placeholder such as "Email address" and an
@@ -475,6 +504,8 @@ class FigmaImporter:
                        "name": k.get("name", "Decoration"), "box": b, "asset_ref": aid,
                        "decor": {"x": round((b["x"] - c["x"]) / c["width"] * 100, 3), "w": round(b["width"] / c["width"] * 100, 3),
                                  "y": round(y, 1), "bottom": bottom}})
+            # first child of its section: drawn above the section's background and colour overlay, below its content
+            node = self.nodes.pop(); self.nodes.insert(self.nodes.index(d) + 1, node)
             if y < -1 or b["x"] < c["x"] - 1 or b["x"] + b["width"] > c["x"] + c["width"] + 1: d["clip"] = True
             self._warn(k["id"], "decoration_kept", f"Faint layer '{k.get('name', '')}' is drawn behind its section.")
 
@@ -542,6 +573,7 @@ class FigmaImporter:
             # same arrangement, scaled with the screen (the % placement already scales); whole sections don't
             layered = W <= 700 and len(kids) > 1 and any(d["box"]["y"] < p["box"]["y"] + p["box"]["height"] - 4 for p, d in zip(kids, kids[1:]))
             if layered: me["max_w"] = round(W, 1)   # scales down on phones, never up past its Figma size on tablets
+            self._z_order(kids)
             # phones: the container's own top padding already spaces the first layer (no padding + margin stacking)
             ptop = next((o["layout"]["padding"][0] for o in me.get("responsive") or [] if o.get("layout")), me["layout"]["padding"][0])
             for i, d in enumerate(kids):
@@ -1034,6 +1066,12 @@ class FigmaImporter:
     # ---------------------------------------------------------------- entry
     def run(self, node_id: str | None = None) -> ImportResult:
         frames, title = self._page_frames(node_id)
+        self._paint: dict[str, int] = {}   # Figma's drawing order: later = on top
+
+        def order(n):
+            self._paint[n.get("id", "")] = len(self._paint)
+            for k in n.get("children") or []: order(k)
+        for fr in frames: order(fr)
         names: list[str] = []
         for fr in frames: self.page_ids[fr["id"]] = "pg-" + _safe(fr["id"])
         for fr in frames:

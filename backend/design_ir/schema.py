@@ -117,6 +117,11 @@ class Fill(BaseModel):
     kind: Literal["solid", "image", "gradient"] = "solid"
     color: Optional[str] = Field(None, pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
     asset_ref: Optional[str] = None
+    # gradient (two colours, linear): color -> color_b, CSS angle (0 = towards the top), stop positions in %
+    color_b: Optional[str] = Field(None, pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
+    angle: float = Field(180, ge=-360, le=720)
+    stop: float = Field(0, ge=0, le=100)
+    stop_b: float = Field(100, ge=0, le=100)
 
 
 class Style(BaseModel):
@@ -206,6 +211,7 @@ class Node(BaseModel):
     place: Optional[Place] = None
     mobile_backdrop: Optional["MobileBackdrop"] = None
     decor: Optional[Decor] = None      # drawn behind the parent's content, positioned absolutely
+    z: Optional[int] = Field(None, ge=1, le=999)   # stacking among overlapping siblings (Figma's layer order)
     clip: bool = False                 # container cuts off what sticks out (a decoration running past its edge)
     max_w: Optional[float] = None   # phones/tablets: never wider than this (px) - a card-sized group of overlapping layers
     embed: Optional[Embed] = None
