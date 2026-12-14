@@ -39,6 +39,7 @@ You need: a GitHub account, a Render account and a Figma account. All three have
    | `F2E_API_KEY` | a long secret of your own, e.g. 30+ random letters and numbers. This is your **app key**. |
    | `F2E_PREVIEW_DIR` | `/tmp/previews` |
    | `F2E_PREVIEW_TTL` | `86400` (previews last 24 hours) |
+   | `FIGMA_TOKEN` | optional: your Figma personal access token. Then nobody pastes a token in the app; it can read every file your Figma account can open. Keep it secret like the app key. |
 
 5. Click **Create Web Service**. The first build takes a few minutes. When the log says
    `Application startup complete`, open the address shown at the top (`https://….onrender.com`).

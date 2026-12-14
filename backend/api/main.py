@@ -29,7 +29,9 @@ def _profile(v: str) -> ElementorProfile:
 
 
 @app.get("/health")
-def health(): return {"status": "ok"}
+def health():
+    # figma_token: only whether the server has its own Figma token (FIGMA_TOKEN), never the token itself
+    return {"status": "ok", "figma_token": bool(os.getenv("FIGMA_TOKEN", "").strip())}
 
 
 @app.post("/convert/preview")
@@ -136,10 +138,17 @@ def make_figma_client(token: str) -> FigmaClient:  # replaced in tests
 
 class FigmaImportRequest(BaseModel):
     figma_url: str = Field(..., max_length=2000)
-    figma_token: str = Field(..., max_length=200)
+    figma_token: str = Field("", max_length=200)   # empty: the server's own FIGMA_TOKEN is used
     title: str | None = Field(None, max_length=120)
     elementor_version: str = Field("3.28.0", pattern=VERSION_RE)
     animations: bool = True   # scrolling ticker, count-up numbers, typing headline (phone menu is always added)
+
+
+def _figma_token(body: "FigmaImportRequest") -> str:
+    """The token pasted in the page, else the one saved on the server (Render -> Environment -> FIGMA_TOKEN)."""
+    t = body.figma_token.strip() or os.getenv("FIGMA_TOKEN", "").strip()
+    if not t: raise HTTPException(400, "No Figma token: paste one, or save it once on the server as FIGMA_TOKEN.")
+    return t
 
 
 @app.post("/figma/import", dependencies=[Depends(require_key)])
@@ -147,7 +156,7 @@ def figma_import(body: FigmaImportRequest, request: Request):
     """Read a Figma file with the user's token, convert it and create a preview. The token is not stored."""
     try:
         key, node = parse_figma_url(body.figma_url)
-        result = FigmaImporter(make_figma_client(body.figma_token), key, animate=body.animations).run(node)
+        result = FigmaImporter(make_figma_client(_figma_token(body)), key, animate=body.animations).run(node)
     except FigmaError as e: raise HTTPException(400, str(e))
     title = body.title or result.title
     try: info = request.app.state.store.create(result.ir, profile=_profile(body.elementor_version), title=title,
@@ -180,7 +189,7 @@ def figma_raw(body: FigmaImportRequest):
     """Download the raw Figma JSON for this link (for troubleshooting conversions). Token not stored."""
     try:
         key, node = parse_figma_url(body.figma_url)
-        c = make_figma_client(body.figma_token)
+        c = make_figma_client(_figma_token(body))
         data = c.get_node(key, node) if node else c.get_file(key)
     except FigmaError as e: raise HTTPException(400, str(e))
     return Response(json.dumps(data), media_type="application/json",

@@ -3,7 +3,7 @@ from backend.api.main import app
 from tests.unit.test_elementor import sample_ir
 
 c = TestClient(app)
-def test_health(): assert c.get("/health").json() == {"status": "ok"}
+def test_health(): assert c.get("/health").json()["status"] == "ok"
 def test_preview_ok():
     r = c.post("/convert/preview", json=sample_ir().model_dump(mode="json"))
     assert r.status_code == 200 and r.json()["elements"] and r.json()["warnings"]

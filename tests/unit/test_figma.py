@@ -202,6 +202,24 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "make_figma_client", lambda token: FakeClient())
     return TestClient(m.app)
 
+def test_server_figma_token_means_nothing_to_paste(api, monkeypatch):
+    import backend.api.main as m
+    seen = []
+    monkeypatch.setattr(m, "make_figma_client", lambda token: seen.append(token) or FakeClient())
+    url = {"figma_url": "https://www.figma.com/design/AbCdEfGhIjKlMn/Acme"}
+    monkeypatch.delenv("FIGMA_TOKEN", raising=False)
+    assert api.get("/health").json()["figma_token"] is False
+    r = api.post("/figma/import", headers={"x-api-key": "k"}, json=url)
+    assert r.status_code == 400 and "FIGMA_TOKEN" in r.json()["detail"]               # clear message, nothing sent
+    monkeypatch.setenv("FIGMA_TOKEN", " figd_server ")
+    h = api.get("/health").json()
+    assert h["figma_token"] is True and "figd" not in str(h)                            # says it has one, never shows it
+    assert api.post("/figma/import", headers={"x-api-key": "k"}, json=url).status_code == 200
+    assert api.post("/figma/import", headers={"x-api-key": "k"}, json={**url, "figma_token": "figd_mine"}).status_code == 200
+    assert seen == ["figd_server", "figd_mine"]                                         # a pasted token still wins
+    page = api.get("/").text
+    assert 'id="tokenbox"' in page and 'id="tokensaved" hidden' in page
+
 def test_api_figma_import_creates_preview(api):
     r = api.post("/figma/import", headers={"x-api-key": "k"},
                  json={"figma_url": "https://www.figma.com/design/AbCdEfGhIjKlMn/Acme", "figma_token": "figd_x"})

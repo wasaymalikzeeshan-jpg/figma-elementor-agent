@@ -8,7 +8,7 @@ Preview and export are built from the same stored `document.json`; a test assert
 **Put it online:** see [documentation/DEPLOY.md](documentation/DEPLOY.md) (GitHub + Render, free).
 **Run on Windows:** double-click `start-windows.bat`, then open http://127.0.0.1:8000/ (app key: `local-dev-only-please-change`).
 
-## Verified (`python -m pytest tests`: 122 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
+## Verified (`python -m pytest tests`: 123 passed; real-Chromium check of dashboard and previews; real WordPress + Elementor 4.5 import, see tests/wordpress)
 - **Web dashboard** at `/`: app key, Figma link + token, Convert, Desktop/Tablet/Mobile preview, page switcher,
   conversion notes, Elementor ZIP download, recent previews, demo button that needs no Figma
 - **Check accuracy** (dashboard button, `backend/api/qa.js`): measures every text/image/button against its Figma
@@ -36,6 +36,8 @@ Preview and export are built from the same stored `document.json`; a test assert
 - **Sliders:** a card Figma shows only the edge of at the page edge (e.g. case study 2) is kept whole; its row
   scrolls sideways card by card: swipe on phones (each card 88% wide, the next one peeks in), trackpad or mouse
   drag on desktop, no scrollbar
+- **Figma token on the server (optional):** set `FIGMA_TOKEN` in Render → Environment and the token box disappears
+  from the app; a token pasted in the app still wins
 - **Working forms (free Elementor):** a form drawn in Figma (fields with an icon, a placeholder such as "Email
   address" and an underline or box, then a button) becomes a real form in the same spot and look: required name and
   email, email/phone checks, "Sending..." state, success and error messages, spam trap. Submissions are e-mailed by

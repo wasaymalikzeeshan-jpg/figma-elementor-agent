@@ -74,9 +74,12 @@ summary{cursor:pointer;font-weight:600}
       <label for="furl">Figma link</label>
       <input id="furl" type="url" placeholder="https://www.figma.com/design/…">
       <p class="hint">Link to the whole file (imports every frame on its first page) or right-click a frame → Copy link to import just that frame.</p>
+      <div id="tokenbox">
       <label for="ftoken">Figma access token</label>
       <input id="ftoken" type="password" autocomplete="off" placeholder="figd_…">
-      <p class="hint">Figma → Settings → Security → Personal access tokens. Give it “File content: Read-only”. It is sent to your server for this import only and never saved there.</p>
+      <p class="hint">Figma → Settings → Security → Personal access tokens. Give it “File content: Read-only”. It is sent to your server for this import only and never saved there. To stop pasting it, save it once on the server as <code>FIGMA_TOKEN</code>.</p>
+      </div>
+      <p class="hint" id="tokensaved" hidden>Figma token: saved on the server, nothing to paste.</p>
       <label for="ftitle">Preview title (optional)</label>
       <input id="ftitle" type="text" maxlength="120">
       <label class="check"><input id="anim" type="checkbox" checked> Add live-site animations (scrolling ticker, counting numbers, typing headline)</label>
@@ -151,8 +154,11 @@ summary{cursor:pointer;font-weight:600}
   $("remember").addEventListener("change", persist);
 
   // ---------- health
-  fetch("/health").then(r => r.ok ? r.json() : Promise.reject()).then(() => {
+  let serverToken = false;
+  fetch("/health").then(r => r.ok ? r.json() : Promise.reject()).then(h => {
     $("health").innerHTML = '<span class="dot ok"></span>Server online';
+    serverToken = !!(h && h.figma_token);
+    if (serverToken) { $("tokenbox").hidden = true; $("tokensaved").hidden = false; $("ftoken").value = ""; }
   }).catch(() => { $("health").innerHTML = '<span class="dot"></span>Server not reachable'; });
 
   // ---------- messages
@@ -184,7 +190,7 @@ summary{cursor:pointer;font-weight:600}
     clear(); persist();
     const url = $("furl").value.trim(), token = $("ftoken").value.trim();
     if (!url) return show("err","Paste a Figma link.");
-    if (!token) return show("err","Paste your Figma access token.");
+    if (!token && !serverToken) return show("err","Paste your Figma access token.");
     busy(true, "Reading your Figma file…");
     show("info","Reading the design and building the website. Large files can take up to a minute.");
     try {
@@ -226,7 +232,7 @@ summary{cursor:pointer;font-weight:600}
   $("raw").addEventListener("click", async () => {
     clear(); persist();
     const url = $("furl").value.trim(), token = $("ftoken").value.trim(), key = $("appkey").value.trim();
-    if (!key || !url || !token) return show("err","Enter the app key, Figma link and token first.");
+    if (!key || !url || (!token && !serverToken)) return show("err","Enter the app key, Figma link and token first.");
     $("raw").disabled = true; show("info","Downloading design data from Figma…");
     try {
       const r = await fetch("/figma/raw", {method:"POST", headers:{"Content-Type":"application/json","x-api-key":key}, body:JSON.stringify({figma_url:url, figma_token:token})});
